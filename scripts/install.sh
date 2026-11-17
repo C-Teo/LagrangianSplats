@@ -8,14 +8,16 @@
 #
 #   bash scripts/install.sh sphere suzanne  # specific scenes
 #   bash scripts/install.sh all             # every scene (~12.8 GB download)
-#   bash scripts/install.sh none            # skip the dataset, only build the extensions
+#   bash scripts/install.sh none            # skip the dataset (weights and extensions still run)
 #
 # What it does, in order:
 #   1. Downloads the requested scenes, checks each archive against a SHA-256 pinned
 #      in this file, scans it, and only then moves it into data/smoke/ and gt/.
-#   2. Clones the two CUDA extensions at pinned commits (standalone clones; nothing
+#   2. Downloads the pretrained ImageNet backbones used by the LPIPS metric into
+#      weights/, each checked against a SHA-256 pinned in lpipsPyTorch/weights.sha256.
+#   3. Clones the two CUDA extensions at pinned commits (standalone clones; nothing
 #      here uses the parent repository's .git or `git submodule`).
-#   3. Compiles them into .venv and checks that they import.
+#   4. Compiles them into .venv and checks that they import.
 #
 # Safe to re-run: finished scenes and existing clones are skipped.
 
@@ -448,7 +450,40 @@ for scene in "${SCENES[@]}"; do
 done
 
 # ----------------------------------------------------------------------------
-# 2. CUDA extension sources, pinned by full commit hash
+# 2. Pretrained ImageNet backbones for the LPIPS metric
+# ----------------------------------------------------------------------------
+# torchvision's own downloader neither checks hashes nor uses the safe loader, so the
+# code never calls it. The files are fetched here instead and pinned by full SHA-256 in
+# lpipsPyTorch/weights.sha256, which the Python loader checks again before every load.
+# (Each file name also carries the hash prefix PyTorch publishes for it.)
+
+WEIGHTS_URL=https://download.pytorch.org/models
+WEIGHTS_MANIFEST=lpipsPyTorch/weights.sha256
+
+echo "== Pretrained weights =="
+mkdir -p weights/torchvision
+while read -r expected name; do
+  [[ "$name" == torchvision/* ]] || continue
+  file="weights/$name"
+  if [[ -f "$file" && "$(sha256_of "$file")" == "$expected" ]]; then
+    echo "  $name: already installed"
+    continue
+  fi
+  rm -f "$file"
+  echo "  $name: downloading"
+  curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --retry 3 --output "$file.part" "$WEIGHTS_URL/$(basename "$name")"
+  if [[ "$(sha256_of "$file.part")" != "$expected" ]]; then
+    rm -f "$file.part"
+    die "$name: SHA-256 mismatch on download; the file was deleted. Re-run to retry."
+  fi
+  chmod 444 "$file.part"
+  mv "$file.part" "$file"
+  echo "  $name: checksum OK"
+done < "$WEIGHTS_MANIFEST"
+
+# ----------------------------------------------------------------------------
+# 3. CUDA extension sources, pinned by full commit hash
 # ----------------------------------------------------------------------------
 
 RASTER_DIR=submodules/depth-diff-gaussian-rasterization
@@ -510,7 +545,7 @@ fi
 echo "  sources match their pinned commits"
 
 # ----------------------------------------------------------------------------
-# 3. Build the extensions into .venv
+# 4. Build the extensions into .venv
 # ----------------------------------------------------------------------------
 #   --no-config           pyproject.toml sets no-build = true (wheels only); lift it for
 #                         these two local source trees only.

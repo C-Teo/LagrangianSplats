@@ -38,10 +38,11 @@ uv run --no-sync python main.py --configs configs/scenes/scalarsyn.py
 `scripts/install.sh` then does the rest, in this order:
 
 1. Downloads the dataset, verifies it and scans it (see [Dataset](#dataset)).
-2. Clones the two CUDA extensions at pinned commits (see [CUDA extensions](#cuda-extensions)).
-3. Compiles them into `.venv` and checks that they import.
+2. Downloads the pretrained weights for the LPIPS metric (see [Pretrained weights](#pretrained-weights)).
+3. Clones the two CUDA extensions at pinned commits (see [CUDA extensions](#cuda-extensions)).
+4. Compiles them into `.venv` and checks that they import.
 
-It is safe to re-run; finished scenes and existing clones are skipped.
+It is safe to re-run; finished scenes, verified weights and existing clones are skipped.
 
 Always run the code with `uv run --no-sync`. The compiled extensions are not part of `uv.lock`, so a plain `uv run` or `uv sync` removes them; re-run `scripts/install.sh` if that happens.
 
@@ -53,6 +54,24 @@ Check versions before building:
 uv run --no-sync python -c "import torch; print(torch.__version__, torch.version.cuda)"
 nvcc --version
 ```
+
+### Pretrained weights
+
+The LPIPS evaluation metric uses ImageNet-pretrained VGG16, AlexNet and SqueezeNet 1.1 backbones from `download.pytorch.org`, plus small LPIPS linear layers shipped inside the hash-locked `lpips` wheel. Every one of these files is pinned by full SHA-256 in `lpipsPyTorch/weights.sha256`:
+
+- `scripts/install.sh` downloads the backbones into `weights/` (gitignored, files made read-only) and rejects any file whose hash does not match.
+- The code checks the hash again every time it loads a file, then loads it with PyTorch's safe weights-only loader. A missing or altered file is an error; nothing is downloaded at runtime.
+
+torchvision's built-in `weights=` downloader is not used, because it neither checks hashes nor uses the safe loader.
+
+### Runtime safeguards
+
+`main.py` calls `utils/security.py:harden_runtime()` before anything else. It:
+
+- forces every `torch.load` to the safe weights-only loader, even one that asks for `weights_only=False`, so a checkpoint cannot run code while being loaded;
+- blocks all `torch.hub` downloads, so no library can silently fetch and unpickle files at runtime.
+
+Any new entrypoint script should call `harden_runtime()` first as well. For extra isolation the code needs no network at runtime, so it can be run with networking disabled, for example `unshare -rn uv run --no-sync python main.py ...` on Linux.
 
 ### CUDA extensions
 

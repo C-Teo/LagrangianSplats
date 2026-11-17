@@ -12,6 +12,7 @@ outputs/
 data/
 gt/
 checkpoints/
+weights/
 
 .venv/
 *.tmp
@@ -21,3 +22,8 @@ checkpoints/
 !imgs/*.jpg
 
 .vscode
+# Local planning notes and proposal
+ref/
+
+# Implementation plans (local only)
+ref/

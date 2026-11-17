@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 from torchvision import models
 
-from .utils import normalize_activation
+from .utils import load_verified, normalize_activation
 
 
 def get_network(net_type: str):
@@ -31,6 +31,14 @@ class LinLayers(nn.ModuleList):
 
         for param in self.parameters():
             param.requires_grad = False
+
+
+def pretrained(constructor, weights_file: str) -> nn.Module:
+    # Build the architecture without torchvision's downloader (which neither checks
+    # hashes nor uses the safe loader), then load the hash-pinned local file.
+    model = constructor(weights=None)
+    model.load_state_dict(load_verified(f'torchvision/{weights_file}', map_location='cpu'))
+    return model
 
 
 class BaseNet(nn.Module):
@@ -67,7 +75,7 @@ class SqueezeNet(BaseNet):
     def __init__(self):
         super(SqueezeNet, self).__init__()
 
-        self.layers = models.squeezenet1_1(weights=models.SqueezeNet1_1_Weights.IMAGENET1K_V1).features
+        self.layers = pretrained(models.squeezenet1_1, 'squeezenet1_1-b8a52dc0.pth').features
         self.target_layers = [2, 5, 8, 10, 11, 12, 13]
         self.n_channels_list = [64, 128, 256, 384, 384, 512, 512]
 
@@ -78,7 +86,7 @@ class AlexNet(BaseNet):
     def __init__(self):
         super(AlexNet, self).__init__()
 
-        self.layers = models.alexnet(weights=models.AlexNet_Weights.IMAGENET1K_V1).features
+        self.layers = pretrained(models.alexnet, 'alexnet-owt-7be5be79.pth').features
         self.target_layers = [2, 5, 8, 10, 12]
         self.n_channels_list = [64, 192, 384, 256, 256]
 
@@ -89,7 +97,7 @@ class VGG16(BaseNet):
     def __init__(self):
         super(VGG16, self).__init__()
 
-        self.layers = models.vgg16(weights=models.VGG16_Weights.IMAGENET1K_V1).features
+        self.layers = pretrained(models.vgg16, 'vgg16-397923af.pth').features
         self.target_layers = [4, 9, 16, 23, 30]
         self.n_channels_list = [64, 128, 256, 512, 512]
 

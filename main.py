@@ -1,3 +1,6 @@
+from utils.security import harden_runtime
+harden_runtime()
+
 import torch
 import numpy as np
 from velocity_common.utils import config_parser, init, set_rand_seed
