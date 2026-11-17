@@ -1,0 +1,35 @@
+[project]
+name = "lagrangian-splats"
+version = "0.1.0"
+description = "LagrangianSplats: Divergence-Free Transport of Gaussian Primitives for Fluid Reconstruction"
+readme = "README.md"
+license = { file = "LICENSE" }
+# Upper bound: taichi 1.7.4 ships wheels only up to CPython 3.13.
+# Lower bound: current numpy / scipy require >= 3.12.
+requires-python = "==3.13.*"
+dependencies = [
+    "torch>=2.13",              # < 2.13 has known CVEs (checkpoint RCE fixed in 2.6 / 2.10)
+    "torchvision>=0.28",
+    "numpy>=2.4",
+    "scipy>=1.17",
+    "matplotlib>=3.10",
+    "pillow>=12.0",             # 9.5.0 had 5 critical / 33 high advisories
+    "imageio>=2.37",
+    "imageio-ffmpeg>=0.6",      # mp4 writer backend for imageio.mimwrite
+    "opencv-python-headless>=4.12",
+    "configargparse>=1.7.1",
+    "lpips==0.1.4",             # final upstream release
+    "plyfile>=1.1",
+    "pytorch-msssim==1.0.0",    # final upstream release
+    "taichi>=1.7.4",
+    "tensorboard>=2.20",
+    "tqdm>=4.67.1",
+]
+
+[tool.uv]
+# Scripts-only repo, nothing to build or install for the project itself.
+package = false
+# Never execute setup.py / build backends from downloaded sdists: wheels only.
+no-build = true
+# Supply-chain cooldown: ignore anything published in the last 7 days.
+exclude-newer = "7 days"
