@@ -16,6 +16,11 @@ import utils.grid_utils as utils_grid
 import torch.nn as nn
 from velocity_common.dfrbf import TiDFRBF
 from velocity_training.semilag import semi_lagrangian_forward, semi_lagrangian_backward
+from velocity_training.momentum import (
+	MomentumPrior, advect_vorticity_field_torch, compute_velocity_gradient_torch,
+	momentum_loss, trilinear_interpolation_torch, vorticity_step,
+)
+from utils.splat_grid import gaussian_mass, splat_density
 from gaussian_renderer import render
 from gaussian_renderer.training import train_specific_frame_gaussian, combine_train_test_datasets
 from utils.loss_utils import l1_loss, ssim
@@ -536,145 +541,71 @@ def visualize_pointcloud_with_opacity(positions, opacity_values, save_path, titl
 	print(f"Saved point cloud visualization with opacity coloring to {save_path}")
 
 
-def trilinear_interpolation_torch(field, x, y, z, Nx, Ny, Nz):
+# trilinear_interpolation_torch, advect_vorticity_field_torch and
+# compute_velocity_gradient_torch now live in velocity_training/momentum.py.
+
+
+# ============================================================================
+# Momentum prior helpers (Plan 1 Stage 1)
+# ============================================================================
+
+def make_momentum_prior(args, device):
+	"""Build the scene-wide momentum prior from config (momentum_mode, beta_init, ...)."""
+	prior = MomentumPrior(
+		mode=getattr(args, 'momentum_mode', 'orig'),
+		beta_init=float(getattr(args, 'beta_init', 0.0)),
+		nu_init=float(getattr(args, 'nu_init', 0.0)),
+		fit_beta=bool(getattr(args, 'fit_beta', True)),
+		fit_nu=bool(getattr(args, 'fit_nu', False)),
+		lr=float(getattr(args, 'momentum_lr', 1e-2)),
+		device=device,
+	)
+	prior.rho_cache = {}
+	prior.warned = set()
+	print(f"[Momentum prior] {prior.summary()}")
+	return prior
+
+
+def _frame_density(t_local, traj_sim, gaussians, inflow_gaussians, inflow_ratio, grid_shape, lengths_tensor,
+				   args, prior, start_frame):
+	"""Density of the Gaussians at local frame t on the training grid (detached).
+
+	Uses the same Gaussian set as rendering: original Gaussians plus the inflow groups
+	present at that frame. Cached by global frame index for the next window's boundary.
 	"""
-	PyTorchinterpolation
-	
-	Args:
-		field: 3D [Nx, Ny, Nz] (torch.Tensor)
-		x, y, z: interpolationcoordinate (torch.Tensor)
-		Nx, Ny, Nz: field size
-	
-	Returns:
-		interpolation (torch.Tensor)
-	"""
-	x = torch.clamp(x, 0, Nx - 1)
-	y = torch.clamp(y, 0, Ny - 1)
-	z = torch.clamp(z, 0, Nz - 1)
-	
-	x0 = torch.floor(x).long()
-	y0 = torch.floor(y).long()
-	z0 = torch.floor(z).long()
-	x1 = torch.clamp(x0 + 1, 0, Nx - 1)
-	y1 = torch.clamp(y0 + 1, 0, Ny - 1)
-	z1 = torch.clamp(z0 + 1, 0, Nz - 1)
-	
-	dx = x - x0.float()
-	dy = y - y0.float()
-	dz = z - z0.float()
-	
-	c000 = field[x0, y0, z0]
-	c001 = field[x0, y0, z1]
-	c010 = field[x0, y1, z0]
-	c011 = field[x0, y1, z1]
-	c100 = field[x1, y0, z0]
-	c101 = field[x1, y0, z1]
-	c110 = field[x1, y1, z0]
-	c111 = field[x1, y1, z1]
-	
-	c00 = c000 * (1 - dx) + c100 * dx
-	c01 = c001 * (1 - dx) + c101 * dx
-	c10 = c010 * (1 - dx) + c110 * dx
-	c11 = c011 * (1 - dx) + c111 * dx
-	
-	c0 = c00 * (1 - dy) + c10 * dy
-	c1 = c01 * (1 - dy) + c11 * dy
-	
-	c = c0 * (1 - dz) + c1 * dz
-	
-	return c
+	pos = traj_sim[t_local]
+	opacity = [gaussians.get_opacity.reshape(-1)]
+	scaling = [gaussians.get_scaling]
+	if t_local > 0 and inflow_ratio > 0 and inflow_gaussians is not None:
+		for g in range(min(t_local, inflow_gaussians.num_groups)):
+			opacity.append(inflow_gaussians.get_group_opacity(g).reshape(-1))
+			scaling.append(inflow_gaussians.get_group_scaling(g))
+	mass = gaussian_mass(torch.cat(opacity), torch.cat(scaling))
+	n = min(pos.shape[0], mass.shape[0])
+	if pos.shape[0] != mass.shape[0] and 'count' not in prior.warned:
+		print(f"  [Momentum prior] Warning: {pos.shape[0]} positions vs {mass.shape[0]} Gaussians at frame "
+			  f"{start_frame + t_local}; using the first {n}.")
+		prior.warned.add('count')
+	rho = splat_density(pos[:n], mass[:n], grid_shape, lengths_tensor,
+						blur_sigma=float(getattr(args, 'density_blur', 1.0)))
+	rho = rho * float(getattr(args, 'rho_scale', 1.0))
+	key = start_frame + t_local
+	prior.rho_cache[key] = rho
+	for old in [k for k in prior.rho_cache if k < start_frame - 1]:
+		del prior.rho_cache[old]
+	return rho
 
 
-def advect_vorticity_field_torch(initial_vorticity, velocity_field, dt, inflow_height_ratio=0.25):
-	"""
-	usevelocity fieldvorticity（PyTorch，）
-
-	Args:
-		initial_vorticity: vorticity [Nx, Ny, Nz, 3] (torch.Tensor)
-		velocity_field: velocity field [Nx, Ny, Nz, 3] (torch.Tensor)
-		dt: time steps (float)
-		inflow_height_ratio: inflow-height ratio（y < inflow_height_ratio * Ny）
-
-	Returns:
-		advected_vorticity: vorticity [Nx, Ny, Nz, 3] (torch.Tensor)
-	"""
-	Nx, Ny, Nz, _ = initial_vorticity.shape
-	device = initial_vorticity.device
-	dtype = initial_vorticity.dtype
-
-	x = torch.linspace(0, Nx-1, Nx, device=device, dtype=dtype)
-	y = torch.linspace(0, Ny-1, Ny, device=device, dtype=dtype)
-	z = torch.linspace(0, Nz-1, Nz, device=device, dtype=dtype)
-	X, Y, Z = torch.meshgrid(x, y, z, indexing='ij')
-
-	inflow_mask = Y < (inflow_height_ratio * Ny)
-
-	advected_vorticity = initial_vorticity.clone()
-
-	non_inflow_mask = ~inflow_mask
-
-	if torch.any(non_inflow_mask):
-		vx = velocity_field[:, :, :, 0]
-		vy = velocity_field[:, :, :, 1]
-		vz = velocity_field[:, :, :, 2]
-
-		x_back = X - vx * dt
-		y_back = Y - vy * dt
-		z_back = Z - vz * dt
-
-		x_norm = x_back / (Nx - 1)
-		y_norm = y_back / (Ny - 1)
-		z_norm = z_back / (Nz - 1)
-
-		valid_mask = (x_norm >= 0) & (x_norm <= 1) & (y_norm >= 0) & (y_norm <= 1) & (z_norm >= 0) & (z_norm <= 1)
-
-		advection_mask = non_inflow_mask & valid_mask
-
-		if torch.any(advection_mask):
-			i_back = x_norm * (Nx - 1)
-			j_back = y_norm * (Ny - 1)
-			k_back = z_norm * (Nz - 1)
-
-			for c in range(3):
-				advected_comp = trilinear_interpolation_torch(
-					initial_vorticity[:, :, :, c],
-					i_back[advection_mask],
-					j_back[advection_mask],
-					k_back[advection_mask],
-					Nx, Ny, Nz
-				)
-				advected_vorticity[:, :, :, c][advection_mask] = advected_comp
-
-	return advected_vorticity
-
-
-def compute_velocity_gradient_torch(velocity_field: torch.Tensor) -> torch.Tensor:
-	"""
-	 ∇u（unit grid spacing），outputshape [Nx, Ny, Nz, 3, 3]
-	Args:
-		velocity_field: [Nx, Ny, Nz, 3]
-	Returns:
-		grad_v: [Nx, Ny, Nz, 3, 3]，framevelocity component(u,v,w)，framecoordinate(x,y,z)
-	"""
-	assert velocity_field.dim() == 4 and velocity_field.shape[-1] == 3, "velocity_field must be [Nx,Ny,Nz,3]"
-	vx = velocity_field[:, :, :, 0]
-	vy = velocity_field[:, :, :, 1]
-	vz = velocity_field[:, :, :, 2]
-	dx_vx = torch.gradient(vx, dim=0)[0]
-	dx_vy = torch.gradient(vy, dim=0)[0]
-	dx_vz = torch.gradient(vz, dim=0)[0]
-	dy_vx = torch.gradient(vx, dim=1)[0]
-	dy_vy = torch.gradient(vy, dim=1)[0]
-	dy_vz = torch.gradient(vz, dim=1)[0]
-	dz_vx = torch.gradient(vx, dim=2)[0]
-	dz_vy = torch.gradient(vy, dim=2)[0]
-	dz_vz = torch.gradient(vz, dim=2)[0]
-	grad_v = torch.stack([
-		torch.stack([dx_vx, dy_vx, dz_vx], dim=-1),
-		torch.stack([dx_vy, dy_vy, dz_vy], dim=-1),
-		torch.stack([dx_vz, dy_vz, dz_vz], dim=-1)
-	], dim=-2)
-	return grad_v
+def _boundary_density(prior, start_frame, traj_sim, gaussians, grid_shape, lengths_tensor, args):
+	"""Density at start_frame-1 for the window-boundary loss: cached from the previous window."""
+	rho = prior.rho_cache.get(start_frame - 1)
+	if rho is not None:
+		return rho
+	if 'boundary' not in prior.warned:
+		print(f"  [Momentum prior] Warning: no cached density for frame {start_frame - 1}; "
+			  f"using frame {start_frame} instead (window boundary only).")
+		prior.warned.add('boundary')
+	return _frame_density(0, traj_sim, gaussians, None, 0.0, grid_shape, lengths_tensor, args, prior, start_frame)
 
 
 # ============================================================================
@@ -1456,7 +1387,8 @@ def _forward_simulation(gaussians, coord_trans, lengths_tensor, vel_models, grid
 def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gaussian_ckpt_path: str = None, dt = None, visualize_opacity=False, inflow_ratio=0.05, insert_ratio=0.01, visualize_inflow_region=False, start_frame=None, end_frame=None,
 										initial_gaussians_state=None, initial_velocity_models_dict=None, initial_velocity_optimizers_dict=None, initial_velocity_schedulers_dict=None,
 										freeze_initial_gaussians_xyz=False, velocity_optimization_counts=None, use_individual_optimizers=False,
-										use_progressive_training=True, num_epochs_override=None, existing_inflow_gaussians=None):
+										use_progressive_training=True, num_epochs_override=None, existing_inflow_gaussians=None,
+										momentum_prior=None):
 	"""
 	Train velocity field using Gaussian Splatting rendering with Analytic Gradients.
 	
@@ -1649,6 +1581,8 @@ def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gauss
 	
 	# Tensorboard & Checkpointing
 	writer = SummaryWriter(log_dir=savedir)
+	if momentum_prior is None:
+		momentum_prior = make_momentum_prior(args, device)
 	os.makedirs(os.path.join(savedir, "ckpt"), exist_ok=True)
 	os.makedirs(os.path.join(savedir, "vis_train"), exist_ok=True)
 	
@@ -1706,6 +1640,7 @@ def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gauss
 		else:
 			vel_optimizer.zero_grad()
 		gaussians.optimizer.zero_grad() # If we want to refine Gaussians too
+		momentum_prior.zero_grad_prior()
 		
 		# Progressive training: gradually increase the number of frames to advect
 		# In the first half of epochs, advect_frame_num linearly increases from 2 to frame_range
@@ -2214,14 +2149,11 @@ def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gauss
 					vorticity_t_minus_1_grid = vorticity_t_minus_1_flat.view(grid_shape + (3,))  # (Nx, Ny, Nz, 3)
 					
 					# Advect vorticity from t-1 to t using velocity at t-1 (predicted by vel_models[t-1])
-					ns_vorticity = advect_vorticity_field_torch(
-						vorticity_t_minus_1_grid, pred_velocity, dt, inflow_height_ratio=0.0
-					)
-					
-					# Compute stretching term: (omega · ∇u) * dt
-					grad_u = compute_velocity_gradient_torch(pred_velocity)  # [Nx, Ny, Nz, 3, 3]
-					omega_dot_grad = torch.einsum('...i,...ij->...j', ns_vorticity, grad_u)
-					ns_vorticity = ns_vorticity + omega_dot_grad * dt
+					# plus stretching (and buoyancy/viscosity in boussinesq mode); see momentum.py
+					rho_prev = (_frame_density(t - 1, traj_sim, gaussians, inflow_gaussians, inflow_ratio,
+											   grid_shape, lengths_tensor, args, momentum_prior, start_frame)
+								if momentum_prior.uses_density else None)
+					ns_vorticity = vorticity_step(vorticity_t_minus_1_grid, pred_velocity, dt, momentum_prior, rho_prev)
 					
 					# Get predicted vorticity at t (predicted by vel_models[t])
 					# This is what the model predicts vorticity should be at frame t
@@ -2283,15 +2215,12 @@ def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gauss
 					
 					# Advect vorticity from start_frame-1 to start_frame using velocity at start_frame-1
 					# pred_velocity is detached, so gradients won't flow to prev_frame_velocity_model
-					ns_vorticity = advect_vorticity_field_torch(
-						vorticity_prev_grid, pred_velocity, dt, inflow_height_ratio=0.0
-					)
-					
-					# Compute stretching term: (omega · ∇u) * dt
-					# pred_velocity is detached, so gradients won't flow to prev_frame_velocity_model
-					grad_u = compute_velocity_gradient_torch(pred_velocity)  # [Nx, Ny, Nz, 3, 3]
-					omega_dot_grad = torch.einsum('...i,...ij->...j', ns_vorticity, grad_u)
-					ns_vorticity = ns_vorticity + omega_dot_grad * dt
+					# plus stretching (and buoyancy/viscosity in boussinesq mode); see momentum.py.
+					# Density at start_frame-1 was cached by the previous window (its frame 0).
+					rho_prev = (_boundary_density(momentum_prior, start_frame, traj_sim, gaussians, grid_shape,
+												  lengths_tensor, args)
+								if momentum_prior.uses_density else None)
+					ns_vorticity = vorticity_step(vorticity_prev_grid, pred_velocity, dt, momentum_prior, rho_prev)
 					
 					# Get predicted vorticity at start_frame (predicted by vel_models[0])
 					# This is what the model predicts vorticity should be at frame start_frame
@@ -2481,6 +2410,10 @@ def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gauss
 			vel_optimizer.step()
 			vel_scheduler.step()
 		gaussians.optimizer.step()
+		momentum_prior.step_prior()
+		if momentum_prior.uses_density:
+			writer.add_scalar("Momentum/beta", float(momentum_prior.beta.detach()), epoch)
+			writer.add_scalar("Momentum/nu", float(momentum_prior.nu.detach()), epoch)
 		
 		# === C.1. Re-advect InitialGS Position (if applicable) ===
 		# After optimizer step, update initialGS position using the updated previous frame velocity model
@@ -2677,14 +2610,11 @@ def train_velocity_model_with_gaussian(args, savedir=None, scale: int = 1, gauss
 					pred_velocity = vel_pred_full.view(grid_shape + (3,))  # (Nx, Ny, Nz, 3)
 					
 					# Advect vorticity from t-1 to t
-					ns_vorticity = advect_vorticity_field_torch(
-						current_vorticity_grid, pred_velocity, dt, inflow_height_ratio=0.0
-					)
-					
-					# Compute stretching term: (omega · ∇u) * dt
-					grad_u = compute_velocity_gradient_torch(pred_velocity)  # [Nx, Ny, Nz, 3, 3]
-					omega_dot_grad = torch.einsum('...i,...ij->...j', ns_vorticity, grad_u)
-					ns_vorticity = ns_vorticity + omega_dot_grad * dt
+					# plus stretching (and buoyancy/viscosity in boussinesq mode); see momentum.py
+					rho_prev = (_frame_density(t - 1, traj_sim, gaussians, inflow_gaussians, inflow_ratio,
+											   grid_shape, lengths_tensor, args, momentum_prior, start_frame)
+								if momentum_prior.uses_density else None)
+					ns_vorticity = vorticity_step(current_vorticity_grid, pred_velocity, dt, momentum_prior, rho_prev)
 					
 					# Update current vorticity for next iteration
 					current_vorticity_grid = ns_vorticity
@@ -3237,6 +3167,7 @@ def train_velocity_model_sliding_window(args, savedir=None, scale: int = 1, gaus
 		w: window size（frame）
 	"""
 	device = set_device(args)
+	momentum_prior = make_momentum_prior(args, device)  # one beta/nu pair for the whole scene
 	
 	# Load Meta Info to get frame_num
 	with open(os.path.join(args.datadir, 'info.json'), 'r') as fp:
@@ -3556,8 +3487,10 @@ def train_velocity_model_sliding_window(args, savedir=None, scale: int = 1, gaus
 			use_individual_optimizers=True,
 			use_progressive_training=use_progressive,
 			num_epochs_override=num_epochs_for_window,
-			existing_inflow_gaussians=prev_inflow_gaussians_to_continue
+			existing_inflow_gaussians=prev_inflow_gaussians_to_continue,
+			momentum_prior=momentum_prior,
 		)
+		momentum_prior.save(os.path.join(savedir, "momentum_prior.json"), window=(start_frame, end_frame))
 		
 		window_train_end = datetime.now()
 		window_train_duration = (window_train_end - window_train_start).total_seconds()

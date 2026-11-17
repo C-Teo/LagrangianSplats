@@ -457,6 +457,8 @@ def config_parser():
 	parser.add_argument("--quick_test", action="store_true", default=False)
 	parser.add_argument("--max_windows", type=int, default=None)
 	parser.add_argument("--eval_frame_limit", type=int, default=None)
+	parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
+						help="override a config value after --configs is loaded (repeatable); VALUE is a Python literal")
 	parser.add_argument("--siren_model_path", type=str, default=None)
 	
 	parser.add_argument("--in_dim", type=int, default=4)

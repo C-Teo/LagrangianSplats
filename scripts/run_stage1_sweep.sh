@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#
+# Plan 1, section 2.4: lambda_nse sweep for the three momentum priors on ScalarSyn.
+#
+#   bash scripts/run_stage1_sweep.sh                 # seed 0, all 9 runs (~7 h on an RTX 4070 laptop)
+#   SEEDS="0 1 2" bash scripts/run_stage1_sweep.sh   # more seeds
+#   MODES="orig_fixed boussinesq" LAMBDAS="0.1" bash scripts/run_stage1_sweep.sh
+#
+# Each run writes log/stage1/<mode>_lam<lambda>/seed<seed>_<timestamp>/ with args.json
+# (fully resolved settings), momentum_prior.json (beta/nu per window) and metrics.txt.
+# Runs execute one after another; a failed run is reported and the sweep continues.
+#
+# Disk: a full run writes ~12 GB, mostly intermediate Gaussian snapshots. After each run
+# that finishes cleanly, scripts/prune_run.py deletes those (~5 GB left per run; see its
+# docstring for exactly what is kept). Failed runs are left untouched. PRUNE=0 disables it.
+
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+MODES=${MODES:-"orig orig_fixed boussinesq"}
+LAMBDAS=${LAMBDAS:-"0.01 0.1 1.0"}
+SEEDS=${SEEDS:-"0"}
+PRUNE=${PRUNE:-1}
+CONFIG=configs/scenes/scalarsyn_stage1.py
+mkdir -p log/stage1
+SUMMARY=log/stage1/sweep_$(date +%Y-%m-%d_%H-%M-%S).txt
+
+for seed in $SEEDS; do
+  for mode in $MODES; do
+    for lam in $LAMBDAS; do
+      name="stage1/${mode}_lam${lam}/seed${seed}"
+      echo "=== $name ($(date +%H:%M:%S))" | tee -a "$SUMMARY"
+      start=$(date +%s)
+      uv run --no-sync python main.py --configs "$CONFIG" \
+        --set "momentum_mode='$mode'" --set "lambda_nse=$lam" --set "fix_seed=$seed" \
+        --set "expname='$name'" > "log/stage1/$(echo "$name" | tr / _).log" 2>&1
+      rc=$?
+      echo "    exit $rc after $(( $(date +%s) - start ))s" | tee -a "$SUMMARY"
+      if [[ "$PRUNE" == 1 && $rc -eq 0 ]]; then
+        run_dir=$(ls -dt "log/${name}"_* 2>/dev/null | head -1)
+        if [[ -n "$run_dir" ]]; then
+          .venv/bin/python -I scripts/prune_run.py "$run_dir" --apply 2>&1 | sed 's/^/    /' | tee -a "$SUMMARY"
+        fi
+      fi
+    done
+  done
+done
+echo "Summary: $SUMMARY"

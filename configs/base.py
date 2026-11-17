@@ -19,6 +19,19 @@ i_save = 100
 lambda_regular = 0.005
 lambda_nse = 0.1
 
+# Momentum (vorticity-transport) prior; see velocity_training/momentum.py.
+#   "orig"        paper-faithful (transposed stretching term)
+#   "orig_fixed"  correct stretching term
+#   "boussinesq"  correct stretching + learnable buoyancy (beta) and optional viscosity (nu)
+momentum_mode = "orig"
+beta_init = 0.0          # in GT density units; ScalarSyn GT fit gives ~0.009-0.012
+fit_beta = True
+nu_init = 0.0            # training-grid units (nu_gt / scale)
+fit_nu = False
+momentum_lr = 1e-2       # Adam lr for beta/nu (in their internal x100 parameterisation)
+density_blur = 3.0       # blur of the splatted density, in training-grid cells
+rho_scale = 1.0          # splatted density -> GT density units (calibrated per scene)
+
 # Inflow Gaussians.
 inflow_ratio = 0.1
 insert_ratio = 0.1

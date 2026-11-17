@@ -56,6 +56,19 @@ if __name__ == "__main__":
 			traceback.print_exc()
 			exit(1)
 
+	# --set KEY=VALUE overrides, applied after the config file (which otherwise wins).
+	for item in args.set:
+		key, sep, raw = item.partition('=')
+		if not sep or not key.isidentifier():
+			raise SystemExit(f"--set expects KEY=VALUE, got {item!r}")
+		import ast
+		try:
+			value = ast.literal_eval(raw)
+		except (ValueError, SyntaxError):
+			value = raw  # plain string
+		setattr(args, key, value)
+		print(f"[Config] Override {key} = {value!r}")
+
 	if getattr(args, 'quick_test', False):
 		args.num_epochs = min(getattr(args, 'num_epochs', 1), 1)
 		args.sliding_window_subsequent_epochs = 1
@@ -69,6 +82,10 @@ if __name__ == "__main__":
 
 	set_rand_seed(args.fix_seed)
 	savedir = init(args)
+	# Record the fully resolved arguments (config + overrides) next to the results.
+	import json, os
+	with open(os.path.join(savedir, "args.json"), "w") as f:
+		json.dump({k: v for k, v in sorted(vars(args).items())}, f, indent=2, default=str)
 
 	bkg_flag = args.white_bkgd
 	args.white_bkgd = np.ones([3], dtype=np.float32) if bkg_flag else None
