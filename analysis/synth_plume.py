@@ -6,11 +6,14 @@
    vorticity equation is never used to make the data, so matching it is a fair test.
    The mean velocity is removed each step (hydrostatic balance), as a velocity recovered
    from vorticity has no mean.
-2. VortexFlow from Gamma = 0 at rest, in one of two particle modes:
+2. VortexFlow from Gamma = 0 at rest, in one of three particle modes:
      lattice  vortex Gaussians on every grid node with V = h^3; the torque uses the GT
               density. Isolates the vortex operators (Poisson, stretching, torque, RK2).
      smoke    Gamma rides on smoke Gaussians emitted in the source with the GT injected
-              mass; rho is their own splat and V = m / rho. This is the Stage 2 setting.
+              mass; rho is their own splat and V = m / rho. Torque is only sampled where
+              smoke Gaussians are, so it misses plume edges that spread past the cloud.
+     seeded   smoke Gaussians carry density only; each step the torque on the grid nodes
+              (own or GT density, --smoke-rho) is emitted as new vortex Gaussians.
 3. Milestones: with the true (beta, nu) and no correction field, the field cosine
    similarity to GT v is > 0.9; started at beta = 2x truth, gradient descent through the
    rollout recovers beta within 10%.
@@ -18,9 +21,10 @@
 The GT solver has numerical viscosity from semi-Lagrangian advection on top of the explicit
 nu; VortexFlow's core growth only models the explicit part, so some mismatch is expected.
 
-Run from the repo root (GPU recommended; ~1-3 min for the defaults on an 8 GB laptop GPU):
-    uv run --no-sync python -m analysis.synth_plume
-    uv run --no-sync python -m analysis.synth_plume --modes lattice smoke --boundaries periodic free
+Run from the repo root (GPU recommended; ~13 min for the defaults with --checkpoint on an 8 GB
+laptop GPU; without --checkpoint the free-boundary fits may not fit in 8 GB):
+    uv run --no-sync python -m analysis.synth_plume --checkpoint
+    uv run --no-sync python -m analysis.synth_plume --modes smoke --sigma0 1 --boundaries periodic   # old scheme
 Writes ref/results/synth_plume.json.
 """
 
@@ -36,6 +40,8 @@ from pathlib import Path
 import torch
 
 from vortex_gaussians import Grid, VortexFlow, VortexState
+from vortex_gaussians.dynamics import baroclinic
+from vortex_gaussians.splat import grid_gradient
 
 
 # --------------------------------------------------------------------------------------------
@@ -136,6 +142,27 @@ def emit(plume, k, mass, sigma0, sigma_rho, gen):
                        s2_rho=torch.full((k,), sigma_rho ** 2, device=d, dtype=dt))
 
 
+def seed_vortices(flow, rho, dt, args):
+    """Seeded mode: emit this step's baroclinic torque as new vortex Gaussians on grid nodes.
+
+    Gamma_node = dt * beta * h^3 * (grad rho x e_up) at every node where |grad rho| exceeds
+    seed_thresh * max|grad rho|. The torque is integrated once here (operator split), and the
+    emitted Gaussians then only advect, stretch and diffuse (V = 0, so step adds no torque).
+    Vorticity sources are thus independent of where the smoke Gaussians happen to be.
+    """
+    grid = flow.grid
+    g = grid_gradient(rho, grid)                                       # [Nx,Ny,Nz,3]
+    mag = g.detach().norm(dim=-1)
+    mask = mag > args.seed_thresh * mag.max().clamp_min(1e-30)
+    x = flow._points[mask]
+    gamma = dt * flow.beta * grid.cell_volume * baroclinic(g[mask], flow.up_axis)
+    k, d, dtype = x.shape[0], x.device, x.dtype
+    return VortexState(x, gamma, torch.full((k,), args.sigma0 ** 2, device=d, dtype=dtype),
+                       mass=torch.zeros(k, device=d, dtype=dtype),
+                       s2_rho=torch.full((k,), args.sigma_rho ** 2, device=d, dtype=dtype),
+                       volume=torch.zeros(k, device=d, dtype=dtype))
+
+
 def rollout(flow, plume, gt, mode, args, checkpoint=False):
     """Yields model velocity grids aligned with gt['v'] (after each step)."""
     grid = flow.grid
@@ -146,7 +173,14 @@ def rollout(flow, plume, gt, mode, args, checkpoint=False):
         if mode == 'smoke':
             new = emit(plume, args.emit, gt['injected'][n], args.sigma0, args.sigma_rho, gen)
             state = new if state is None else state.append(new)
-            rho = None
+            rho = gt['rho_force'][n] if args.smoke_rho == 'gt' else None   # 'gt': torque from GT density
+        elif mode == 'seeded':
+            new = emit(plume, args.emit, gt['injected'][n], args.sigma0, args.sigma_rho, gen)
+            new.volume = torch.zeros_like(new.mass)                        # smoke carries density only
+            state = new if state is None else state.append(new)
+            rho_t = gt['rho_force'][n] if args.smoke_rho == 'gt' else flow.density_grid(state)
+            state = state.append(seed_vortices(flow, rho_t, plume.dt, args))
+            rho = None                                                     # torque already emitted
         else:
             rho = gt['rho_force'][n]
         if checkpoint:
@@ -157,7 +191,7 @@ def rollout(flow, plume, gt, mode, args, checkpoint=False):
             v = res[6]
         else:
             state, _ = flow.step(state, plume.dt, rho=rho)
-            v = flow.fields(state, rho if mode == 'lattice' else None)['v']
+            v = flow.fields(state, rho)['v']
         outs.append((v, state))
     return outs
 
@@ -189,7 +223,7 @@ def velocity_loss(outs, gt, skip):
 
 def make_flow(grid, boundary, beta, args, device, dtype, fit_beta=False):
     return VortexFlow(grid, boundary, beta_init=beta, nu_init=args.nu, fit_beta=fit_beta, fit_nu=False,
-                      volume_max=args.volume_max, device=device, dtype=dtype)
+                      volume_max=args.volume_max, rho_floor=args.rho_floor, device=device, dtype=dtype)
 
 
 def evaluate(plume, gt, mode, boundary, args, device, dtype):
@@ -208,7 +242,7 @@ def evaluate(plume, gt, mode, boundary, args, device, dtype):
             'mean_speed_ratio': sum(f['speed_ratio'] for f in later) / len(later),
             'n_particles': int(outs[-1][1].n),
         }
-        if mode == 'smoke':
+        if mode in ('smoke', 'seeded'):
             rho_m = flow.density_grid(outs[-1][1])
             a, b = rho_m.flatten(), gt['rho'][-1].flatten()
             res['true_coeffs']['final_density_corr'] = float(torch.corrcoef(torch.stack([a, b]))[0, 1])
@@ -221,19 +255,27 @@ def evaluate(plume, gt, mode, boundary, args, device, dtype):
     res['forward_seconds'] = time.time() - t0
 
     flow = make_flow(grid, boundary, args.beta_start * args.beta, args, device, dtype, fit_beta=True)
-    opt = torch.optim.Adam([flow.raw_beta], lr=args.lr)
+    # Low momentum so beta does not coast past the minimum; decay to 10% of the peak lr to settle.
+    opt = torch.optim.Adam([flow.raw_beta], lr=args.lr, betas=(args.momentum, 0.999))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, args.iters), eta_min=0.1 * args.lr)
     hist = []
     t0 = time.time()
     for it in range(args.iters):
         opt.zero_grad()
+        beta_used = flow.beta.item()
         loss = velocity_loss(rollout(flow, plume, gt, mode, args, checkpoint=args.checkpoint), gt, args.skip)
         loss.backward()
         opt.step()
-        hist.append({'iter': it, 'loss': loss.item(), 'beta': flow.beta.item()})
+        sched.step()
+        hist.append({'iter': it, 'loss': loss.item(), 'beta_used': beta_used, 'beta': flow.beta.item()})
         print(f'  [{mode}/{boundary}] iter {it:3d} loss {hist[-1]["loss"]:.4f} beta {hist[-1]["beta"]:.5f}')
     beta_fit = flow.beta.item()
     res['fit'] = {'start': args.beta_start * args.beta, 'beta': beta_fit, 'rel_error': beta_fit / args.beta - 1,
                   'history': hist, 'seconds': time.time() - t0}
+    if hist:
+        best = min(hist, key=lambda e: e['loss'])        # loss of the beta it was evaluated at
+        res['fit']['best_loss_beta'] = best['beta_used']
+        res['fit']['best_loss_rel_error'] = best['beta_used'] / args.beta - 1
     res['milestones'] = {'cosine_gt_0.9': res['true_coeffs']['mean_cosine'] > 0.9,
                          'beta_within_10pct': abs(beta_fit / args.beta - 1) < 0.1}
     return res
@@ -247,17 +289,23 @@ def main(argv=None):
     ap.add_argument('--beta', type=float, default=0.02)
     ap.add_argument('--nu', type=float, default=0.0)
     ap.add_argument('--noise', type=float, default=0.0, help='random kicks at the source (unmodelled forcing)')
-    ap.add_argument('--modes', nargs='+', default=['lattice', 'smoke'], choices=['lattice', 'smoke'])
+    ap.add_argument('--modes', nargs='+', default=['lattice', 'seeded'], choices=['lattice', 'smoke', 'seeded'])
     ap.add_argument('--boundaries', nargs='+', default=['periodic', 'free'])
-    ap.add_argument('--sigma0', type=float, default=1.0, help='vortex core std at birth (cells)')
+    ap.add_argument('--sigma0', type=float, default=0.6, help='vortex core std at birth (cells)')
     ap.add_argument('--sigma-rho', type=float, default=1.0, help='smoke Gaussian std (cells)')
     ap.add_argument('--emit', type=int, default=400, help='smoke Gaussians emitted per step')
+    ap.add_argument('--smoke-rho', choices=['own', 'gt'], default='own',
+                    help="smoke mode: torque/volumes from the Gaussians' own density or the GT density grid")
+    ap.add_argument('--seed-thresh', type=float, default=0.01,
+                    help='seeded mode: emit vortices where |grad rho| > thresh * max')
+    ap.add_argument('--rho-floor', type=float, default=1e-3, help='density floor in m / rho volumes')
     ap.add_argument('--volume-max', type=float, default=8.0, help='cap on m / rho volumes (cells^3)')
     ap.add_argument('--skip', type=int, default=5, help='early frames left out of the metrics (tiny flow)')
     ap.add_argument('--scan', type=float, nargs='*', default=[0.5, 1.0, 1.5, 2.0])
     ap.add_argument('--beta-start', type=float, default=2.0, help='fit starts at this multiple of the true beta')
-    ap.add_argument('--iters', type=int, default=40)
-    ap.add_argument('--lr', type=float, default=0.2, help='Adam lr on beta / BETA_SCALE')
+    ap.add_argument('--iters', type=int, default=150)
+    ap.add_argument('--lr', type=float, default=0.1, help='peak Adam lr on beta / BETA_SCALE (cosine-decayed to 10%%)')
+    ap.add_argument('--momentum', type=float, default=0.5, help='Adam beta1 for the beta fit')
     ap.add_argument('--checkpoint', action='store_true', help='activation checkpointing per step (less memory)')
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -282,7 +330,8 @@ def main(argv=None):
             tc = r['true_coeffs']
             print(f'{mode}/{boundary}: mean cosine {tc["mean_cosine"]:.3f} (final {tc["final_cosine"]:.3f}), '
                   f'speed ratio {tc["mean_speed_ratio"]:.2f}; beta fit {r["fit"]["beta"]:.5f} '
-                  f'({100 * r["fit"]["rel_error"]:+.1f}%); milestones {r["milestones"]}')
+                  f'({100 * r["fit"]["rel_error"]:+.1f}%; lowest-loss '
+                  f'{100 * r["fit"].get("best_loss_rel_error", float("nan")):+.1f}%); milestones {r["milestones"]}')
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2))

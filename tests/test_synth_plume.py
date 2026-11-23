@@ -30,9 +30,10 @@ class TinyPlume(unittest.TestCase):
                 out = Path(d) / 'r.json'
                 res = main(['--shape', '12', '16', '12', '--steps', '4', '--iters', '1', '--scan', '1.0',
                             '--skip', '1', '--emit', '50', '--device', 'cpu', '--float64',
-                            '--boundaries', 'periodic', '--out', str(out)] + extra)
+                            '--boundaries', 'periodic', '--modes', 'lattice', 'smoke', 'seeded',
+                            '--out', str(out)] + extra)
                 self.assertTrue(out.exists())
-                self.assertEqual(len(res['runs']), 2)
+                self.assertEqual(len(res['runs']), 3)
                 for r in res['runs']:
                     self.assertTrue(all(map(lambda f: f == f, [r['fit']['beta'], r['true_coeffs']['mean_cosine']])))
 

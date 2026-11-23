@@ -63,12 +63,15 @@ def scatter_trilinear(x: torch.Tensor, values: torch.Tensor, grid: Grid) -> torc
         values = values[:, None]
     nx, ny, nz = grid.shape
     C = values.shape[1]
+    # Outside points get zero weight rather than being indexed out, so shapes never depend on
+    # the data (activation checkpointing recomputes the step and CUDA index_add is not
+    # bit-deterministic, so a point on the boundary could otherwise flip in or out).
     keep = grid.inside(x)
-    x, values = x[keep], values[keep]
+    values = values * keep[:, None].to(values.dtype)
     dims = torch.tensor(grid.shape, device=x.device)
     idx = x / grid.h
-    base = torch.minimum(torch.floor(idx.detach()).long(), dims - 2)
-    frac = idx - base.to(idx.dtype)                 # differentiable in x
+    base = torch.clamp(torch.floor(idx.detach()).long(), min=torch.zeros_like(dims), max=dims - 2)
+    frac = (idx - base.to(idx.dtype)).clamp(0.0, 1.0)   # differentiable in x inside the domain
     out = torch.zeros(nx * ny * nz, C, device=x.device, dtype=values.dtype)
     for dx in (0, 1):
         wx = frac[:, 0] if dx else 1 - frac[:, 0]
