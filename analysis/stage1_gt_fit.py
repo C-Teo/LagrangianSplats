@@ -44,6 +44,17 @@ DTYPE = torch.float64
 # Loading and axis conventions
 # ----------------------------------------------------------------------------
 
+def load_gt_velocity(gt_dir: Path, frame: int, crop_xyz) -> torch.Tensor:
+    """Read one raw velocity frame as [X,Y,Z,3], with stored component order."""
+    nx, ny, nz = crop_xyz
+    path = gt_dir / f'velocity_{frame:04d}.npz'
+    with np.load(path) as data:
+        velocity = data['arr_0'][:nz, :ny, :nx, :]
+        if velocity.shape != (nz, ny, nx, 3):
+            raise ValueError(f'Expected velocity shape {(nz, ny, nx, 3)} in {path}, got {velocity.shape}')
+        return torch.from_numpy(np.ascontiguousarray(velocity.transpose(2, 1, 0, 3)))
+
+
 def load_gt(gt_dir: Path, n_frames: int, crop_xyz):
     """Return rho [T,X,Y,Z] and raw velocity [T,X,Y,Z,3] (components as stored), CPU float64.
 
@@ -53,9 +64,8 @@ def load_gt(gt_dir: Path, n_frames: int, crop_xyz):
     rhos, vels = [], []
     for t in range(n_frames):
         r = np.load(gt_dir / f'density_{t:04d}.npz')['arr_0'][:nz, :ny, :nx, 0]
-        v = np.load(gt_dir / f'velocity_{t:04d}.npz')['arr_0'][:nz, :ny, :nx, :]
         rhos.append(torch.from_numpy(np.ascontiguousarray(r.transpose(2, 1, 0))))
-        vels.append(torch.from_numpy(np.ascontiguousarray(v.transpose(2, 1, 0, 3))))
+        vels.append(load_gt_velocity(gt_dir, t, crop_xyz))
     return torch.stack(rhos).to(DTYPE), torch.stack(vels).to(DTYPE)
 
 
