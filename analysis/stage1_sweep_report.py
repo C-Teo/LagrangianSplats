@@ -36,7 +36,10 @@ METRICS = {
 
 def read_run(run: Path):
     args = json.loads((run / 'args.json').read_text())
-    row = {'run': str(run), 'mode': args.get('momentum_mode', 'orig'),
+    mode = args.get('momentum_mode', 'orig')
+    if mode == 'boussinesq' and args.get('fit_beta') in (False, 'False', 'false'):
+        mode = 'boussinesq_fixbeta'          # beta held at beta_init, not learned
+    row = {'run': str(run), 'mode': mode,
            'lambda_nse': float(args.get('lambda_nse')), 'seed': int(args.get('fix_seed', 0))}
     vel = run / 'metrics.txt'
     if vel.exists():

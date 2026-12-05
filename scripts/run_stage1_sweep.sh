@@ -31,8 +31,13 @@ for seed in $SEEDS; do
       name="stage1/${mode}_lam${lam}/seed${seed}"
       echo "=== $name ($(date +%H:%M:%S))" | tee -a "$SUMMARY"
       start=$(date +%s)
+      # boussinesq_fixbeta: Boussinesq loss with beta held at beta_init (the GT fit), not learned.
+      case "$mode" in
+        boussinesq_fixbeta) mode_args=(--set "momentum_mode='boussinesq'" --set "fit_beta=False") ;;
+        *)                  mode_args=(--set "momentum_mode='$mode'") ;;
+      esac
       uv run --no-sync python main.py --configs "$CONFIG" \
-        --set "momentum_mode='$mode'" --set "lambda_nse=$lam" --set "fix_seed=$seed" \
+        "${mode_args[@]}" --set "lambda_nse=$lam" --set "fix_seed=$seed" \
         --set "expname='$name'" > "log/stage1/$(echo "$name" | tr / _).log" 2>&1
       rc=$?
       echo "    exit $rc after $(( $(date +%s) - start ))s" | tee -a "$SUMMARY"
