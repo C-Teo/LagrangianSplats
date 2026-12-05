@@ -1,6 +1,6 @@
 """Tests for the Stage 2 vortex-Gaussian operators and dynamics (Plan 2, section 1.1-1.2).
 
-Run: uv run --no-sync python -m unittest tests.test_vortex -v
+Run: uv run --no-sync python -m pytest tests/test_vortex.py
 All on CPU in float64 with small grids (a few seconds each).
 """
 

@@ -26,6 +26,19 @@ dependencies = [
     "tqdm>=4.67.1",
 ]
 
+[dependency-groups]
+# Installed by `uv sync` by default; skip with `uv sync --no-dev`.
+dev = [
+    "pytest>=9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Repo root on sys.path, so `from analysis...` / `from vortex_gaussians...` resolve
+# with plain `pytest` as well as `python -m pytest`.
+pythonpath = ["."]
+addopts = ["-ra"]
+
 [tool.uv]
 # Scripts-only repo, nothing to build or install for the project itself.
 package = false

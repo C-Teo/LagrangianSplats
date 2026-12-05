@@ -1,6 +1,6 @@
 """Tests for the momentum prior (velocity_training/momentum.py) and density splatting.
 
-Run: uv run --no-sync python -m unittest tests.test_momentum -v
+Run: uv run --no-sync python -m pytest tests/test_momentum.py
 """
 
 import math

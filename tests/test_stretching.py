@@ -1,6 +1,6 @@
 """Plan 1, step 0: which contraction does the vortex-stretching term in train.py use?
 
-Run: uv run --no-sync python -m unittest tests.test_stretching -v
+Run: uv run --no-sync python -m pytest tests/test_stretching.py
 
 Background. The vorticity equation's stretching term is
     ((omega . grad) v)_i = sum_j omega_j d_j v_i

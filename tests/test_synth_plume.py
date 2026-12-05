@@ -1,6 +1,6 @@
 """Code-path checks for analysis/synth_plume.py on a tiny grid (not the validation itself).
 
-Run: uv run --no-sync python -m unittest tests.test_synth_plume -v
+Run: uv run --no-sync python -m pytest tests/test_synth_plume.py
 """
 
 import tempfile
