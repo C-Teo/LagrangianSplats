@@ -77,7 +77,9 @@ if __name__ == "__main__":
 		args.coarse_iterations = min(getattr(args, 'coarse_iterations', 20), 20)
 		args.i_draw = max(getattr(args, 'i_draw', 100), 100)
 		args.i_save = max(getattr(args, 'i_save', 100), 100)
-		args.max_windows = 1 if getattr(args, 'max_windows', None) is None else args.max_windows
+		# Each window saves the Gaussians of its first frame only, and evaluation needs one
+		# saved frame per evaluated frame, so train as many windows as frames evaluated (2).
+		args.max_windows = 2 if getattr(args, 'max_windows', None) is None else args.max_windows
 		args.eval_frame_limit = 2 if getattr(args, 'eval_frame_limit', None) is None else args.eval_frame_limit
 
 	set_rand_seed(args.fix_seed)
