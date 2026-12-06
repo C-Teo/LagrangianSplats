@@ -180,5 +180,41 @@ class TestTrainVortex(unittest.TestCase):
         self.assertIsNone(fx.window.initial.x.grad)
 
 
+
+class TestGradientIsolation(unittest.TestCase):
+    """The helpers behind analysis/stage2_gradient_isolation.py, on the CPU fixture."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture()
+
+    def test_directional_check_on_a_smooth_renderer(self):
+        from analysis.stage2_gradient_isolation import directional_check
+        fx = self.fx
+        cam = fx.cameras[1][0]
+        x0 = fx.window.initial.x
+        loss_fn = lambda xyz: torch.nn.functional.l1_loss(
+            soft_render(cam, fx.window.appearance.view(xyz)), cam.original_image + 0.05)
+        d = torch.randn(x0.shape, generator=torch.Generator().manual_seed(1), dtype=D)
+        r = directional_check(loss_fn, x0, d, (1e-3, 1e-5), scale=0.5)
+        self.assertGreater(abs(r['autograd']), 1e-8)
+        self.assertLess(r['fd'][-1]['relative_error'], 1e-6, r)
+
+    def test_smooth_observer_gradient_matches_finite_difference(self):
+        from analysis.stage2_gradient_isolation import smooth_observer
+        fx = self.fx
+        check = finite_difference_check(fx.flow(2 * TRUE_BETA), fx.window, DT, smooth_observer(0), eps=1e-4,
+                                        substeps=2, checkpoint=True)
+        self.assertGreater(abs(check['autograd']), 1e-10)
+        self.assertLess(check['relative_error'], 1e-6, check)
+
+    def test_cast_window_changes_dtype_only(self):
+        from analysis.stage2_gradient_isolation import cast_window
+        w = cast_window(self.fx.window, torch.float32)
+        self.assertEqual(w.initial.x.dtype, torch.float32)
+        self.assertEqual(sorted(w.inflow), sorted(self.fx.window.inflow))
+        torch.testing.assert_close(w.initial.x.double(), self.fx.window.initial.x, atol=1e-5, rtol=1e-6)
+
+
 if __name__ == '__main__':
     unittest.main()

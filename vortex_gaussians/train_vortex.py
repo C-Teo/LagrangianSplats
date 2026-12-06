@@ -333,6 +333,53 @@ def frame_cameras(data_dir, settings, scene_metadata, frame, split, limit=None):
     return cams
 
 
+def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2, rho_scale=1.3e7,
+                   split='train', max_cameras=None, inflow=True):
+    """Window, cameras and CUDA renderer for a ScalarSyn baseline run (CUDA only).
+
+    Returns a namespace with grid, dt, window, cameras, render(camera, gaussians),
+    to_world(centres), transform, lengths, origin, settings, missing_inflow and device."""
+    import json
+    from pathlib import Path
+
+    from analysis.train_stage2_video import read_anchor, transform_parameters
+    from gaussian_renderer import render as cuda_render
+    from gaussian_renderer.training import get_background_color
+    from velocity_common.coordinate_transform import CoordinateTransform
+    from .splat import Grid
+
+    baseline = Path(baseline)
+    settings = json.loads((baseline / 'args.json').read_text())
+    data_dir = Path(data_dir) if data_dir else Path(settings['datadir'])
+    scene_metadata = json.loads((data_dir / 'info.json').read_text())
+    lengths = tuple(settings.get(k, n) for k, n in zip(('Nx', 'Ny', 'Nz'), (100, 150, 100)))
+    shape = tuple(int(n) // grid_scale for n in lengths)
+    grid = Grid(shape, h=float(grid_scale))
+    origin = grid.h / 2
+    dt = float(settings.get('sim_steps', 2))
+    device = torch.device('cuda')
+
+    transform = CoordinateTransform(*transform_parameters(scene_metadata, settings), device)
+    sh_degree, anchor = read_anchor(baseline / 'frame_gaussians' / f'frame_{start:03d}_gaussian.pth')
+    anchor = {k: v.to(device) for k, v in anchor.items()}
+    groups = baseline_inflow_groups(baseline, start + 1, start + frames, device) if inflow else {}
+    window = build_window(anchor, sh_degree, groups, start, frames, transform, lengths,
+                          vortex_sigma=grid.h, density_sigma=grid.h, rho_scale=rho_scale, grid_origin=origin)
+    cameras = {t: frame_cameras(data_dir, settings, scene_metadata, t, split, max_cameras)
+               for t in window.observed_frames}
+    background = get_background_color(SimpleNamespace(**({'white_background': False} | settings)), device)
+    pipe = SimpleNamespace(debug=False, convert_SHs_python=False, compute_cov3D_python=False)
+
+    def render(camera, gaussians):
+        return cuda_render(camera, gaussians, pipe, background, stage='coarse')['render']
+
+    return SimpleNamespace(
+        grid=grid, dt=dt, window=window, cameras=cameras, render=render, transform=transform,
+        lengths=lengths, origin=origin, settings=settings, device=device,
+        to_world=lambda c: world_positions(c, transform, lengths, origin),
+        missing_inflow=[b for b in range(start + 1, start + frames + 1) if b not in groups])
+
+
 def main():
     import argparse
     import json
@@ -341,10 +388,9 @@ def main():
     from utils.security import harden_runtime
     harden_runtime()
 
-    from analysis.train_stage2_video import read_anchor, save_rgb, transform_parameters
+    from analysis.train_stage2_video import save_rgb
     from .model import VortexFlow
     from .poisson import BOUNDARIES
-    from .splat import Grid
 
     p = argparse.ArgumentParser(description='Fit beta from multi-view video through a vortex rollout.')
     p.add_argument('--baseline', type=Path, required=True, help='Run with args.json, frame_gaussians/, window_*/')
@@ -374,39 +420,13 @@ def main():
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')
 
-    settings = json.loads((args.baseline / 'args.json').read_text())
-    data_dir = args.data_dir or Path(settings['datadir'])
-    scene_metadata = json.loads((data_dir / 'info.json').read_text())
-    lengths = tuple(settings.get(k, n) for k, n in zip(('Nx', 'Ny', 'Nz'), (100, 150, 100)))
-    shape = tuple(int(n) // args.grid_scale for n in lengths)
-    grid = Grid(shape, h=float(args.grid_scale))
-    origin = grid.h / 2
-    dt = float(settings.get('sim_steps', 2))
-    device = torch.device('cuda')
-
-    from gaussian_renderer import render as cuda_render
-    from gaussian_renderer.training import get_background_color
-    from velocity_common.coordinate_transform import CoordinateTransform
-
-    transform = CoordinateTransform(*transform_parameters(scene_metadata, settings), device)
-    checkpoint_path = args.baseline / 'frame_gaussians' / f'frame_{args.start:03d}_gaussian.pth'
-    sh_degree, anchor = read_anchor(checkpoint_path)
-    anchor = {k: v.to(device) for k, v in anchor.items()}
-    inflow = {} if args.no_inflow else baseline_inflow_groups(
-        args.baseline, args.start + 1, args.start + args.frames, device)
-    window = build_window(anchor, sh_degree, inflow, args.start, args.frames, transform, lengths,
-                          vortex_sigma=grid.h, density_sigma=grid.h, rho_scale=args.rho_scale,
-                          grid_origin=origin)
-    missing = [b for b in range(args.start + 1, args.start + args.frames + 1) if b not in inflow]
-    cameras = {t: frame_cameras(data_dir, settings, scene_metadata, t, args.split, args.max_cameras)
-               for t in window.observed_frames}
-    background = get_background_color(SimpleNamespace(**({'white_background': False} | settings)), device)
-    pipe = SimpleNamespace(debug=False, convert_SHs_python=False, compute_cov3D_python=False)
-
-    def render(camera, gaussians):
-        return cuda_render(camera, gaussians, pipe, background, stage='coarse')['render']
-
-    to_world = lambda c: world_positions(c, transform, lengths, origin)
+    setup = load_scalarsyn(args.baseline, args.data_dir, args.start, args.frames, grid_scale=args.grid_scale,
+                           rho_scale=args.rho_scale, split=args.split, max_cameras=args.max_cameras,
+                           inflow=not args.no_inflow)
+    grid, dt, window, cameras, render, to_world = (setup.grid, setup.dt, setup.window, setup.cameras,
+                                                   setup.render, setup.to_world)
+    shape, inflow, missing, device, origin = (grid.shape, window.inflow, setup.missing_inflow, setup.device,
+                                              setup.origin)
     observe = image_observer(cameras, window.appearance, render, to_world)
     flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device)
     kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator)
