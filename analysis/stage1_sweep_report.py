@@ -89,7 +89,6 @@ def main():
             entry[f'{key}_sd'] = sd
         table.append(entry)
 
-    # Best setting per metric, and each mode's best lambda vs the A_fixed baseline at the same lambda.
     out = {'runs': rows, 'table': table,
            'incomplete_runs': [r['run'] for r in rows if not r['complete']]}
     Path('ref/results').mkdir(parents=True, exist_ok=True)
@@ -107,17 +106,24 @@ def main():
         lines.append(f"| {e['mode']} | {e['lambda_nse']:g} | {e['seeds']} | {cell('vel_mse')} | {cell('vel_cosine')} | "
                      f"{cell('vor_mse')} | {cell('div', 6)} | {cell('test_psnr', 2)} | {cell('test_ssim')} | "
                      f"{cell('test_lpips_vgg')} | {cell('train_psnr', 2)} | {fmt(e['beta_final'], 5)} |")
-    baseline = {e['lambda_nse']: e for e in table if e['mode'] == 'orig_fixed'}
+    # Each Boussinesq variant against each A baseline run at the same lambda.
+    by_key = {(e['mode'], e['lambda_nse']): e for e in table}
     deltas = []
     for e in table:
-        b = baseline.get(e['lambda_nse'])
-        if e['mode'] == 'boussinesq' and b:
-            deltas.append(f"- λ={e['lambda_nse']:g}: vel MSE {fmt(e['vel_mse'])} vs {fmt(b['vel_mse'])} "
-                          f"({100 * (e['vel_mse'] / b['vel_mse'] - 1):+.1f}%), "
-                          f"test PSNR {fmt(e['test_psnr'], 2)} vs {fmt(b['test_psnr'], 2)} dB "
-                          f"({e['test_psnr'] - b['test_psnr']:+.2f} dB)")
+        if not e['mode'].startswith('boussinesq'):
+            continue
+        for base in ('orig_fixed', 'orig'):
+            b = by_key.get((base, e['lambda_nse']))
+            if b:
+                deltas.append(f"- {e['mode']} vs {base}, λ={e['lambda_nse']:g}: "
+                              f"vel MSE {fmt(e['vel_mse'])} vs {fmt(b['vel_mse'])} "
+                              f"({100 * (e['vel_mse'] / b['vel_mse'] - 1):+.1f}%), "
+                              f"vel cos {fmt(e['vel_cosine'])} vs {fmt(b['vel_cosine'])}, "
+                              f"test PSNR {fmt(e['test_psnr'], 2)} vs {fmt(b['test_psnr'], 2)} dB "
+                              f"({e['test_psnr'] - b['test_psnr']:+.2f} dB)")
     if deltas:
-        lines += ['', '## Boussinesq vs A_fixed (main baseline) at equal λ', ''] + deltas
+        lines += ['', '## Boussinesq variants vs A baselines at equal λ', '',
+                  'Compare differences with the seed spread (± sd) where a row has more than one seed.', ''] + deltas
     if out['incomplete_runs']:
         lines += ['', '## Incomplete runs', ''] + [f'- {r}' for r in out['incomplete_runs']]
     Path('ref/results/stage1_sweep.md').write_text('\n'.join(lines) + '\n')
