@@ -243,6 +243,21 @@ def finite_difference_check(flow, window, dt, observe, *, eps=1e-3, **kwargs):
             'relative_error': abs(autograd - fd) / scale}
 
 
+def scan_beta(flow, window, dt, observe, betas, **kwargs):
+    """Window loss at each beta (forward only, no gradient). Restores beta afterwards."""
+    kwargs.pop('checkpoint', None)
+    original = flow.raw_beta.detach().clone()
+    rows = []
+    with torch.no_grad():
+        for beta in betas:
+            flow.raw_beta.copy_(torch.as_tensor(beta / flow.BETA_SCALE))
+            loss, records = window_loss(flow, window, dt, observe, backward=False, **kwargs)
+            rows.append({'beta': float(beta), 'loss': loss, 'per_frame': [r['image_l1'] for r in records],
+                         'max_cfl': max(r['max_cfl'] for r in records)})
+        flow.raw_beta.copy_(original)
+    return rows
+
+
 def fit_beta(flow, window, dt, observe, *, epochs: int, lr: float, log=None, **kwargs):
     """Adam on beta only. Returns (history, final record)."""
     if not flow.raw_beta.requires_grad:
@@ -411,6 +426,8 @@ def main():
     p.add_argument('--no-inflow', action='store_true', help='Ablation: skip inflow groups')
     p.add_argument('--fd-check', action='store_true', help='Compare autograd and finite-difference gradients first')
     p.add_argument('--fd-eps', type=float, default=1e-2)
+    p.add_argument('--scan', type=float, nargs=3, metavar=('LO', 'HI', 'N'),
+                   help='Also evaluate the loss at N evenly spaced beta values in [LO, HI] (forward only)')
     p.add_argument('--out', type=Path, default=Path('ref/results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or args.start < 0:
@@ -443,6 +460,13 @@ def main():
     if args.fd_check:
         report['fd_check'] = finite_difference_check(flow, window, dt, observe, eps=args.fd_eps, **kw)
         print('fd check:', json.dumps(report['fd_check']))
+    if args.scan:
+        lo, hi, count = args.scan
+        betas = [lo + (hi - lo) * i / max(int(count) - 1, 1) for i in range(int(count))]
+        report['scan'] = scan_beta(flow, window, dt, observe, betas, **kw)
+        best = min(report['scan'], key=lambda r: r['loss'])
+        print('scan: ' + '  '.join(f"{r['beta']:.4f}:{r['loss']:.5f}" for r in report['scan']))
+        print(f"scan minimum at beta {best['beta']:.4f} (loss {best['loss']:.6f})")
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_beta(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, log=print, **kw)
     report.update(history=history, final=final, peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 2 ** 30)

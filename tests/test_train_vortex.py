@@ -16,7 +16,7 @@ import torch
 
 from vortex_gaussians import Grid, VortexFlow
 from vortex_gaussians.train_vortex import (Appearance, Window, finite_difference_check, fit_beta, image_observer,
-                                           particles_from_raw, window_loss)
+                                           particles_from_raw, scan_beta, window_loss)
 
 D = torch.float64
 TRUE_BETA = 0.08
@@ -158,6 +158,14 @@ class TestTrainVortex(unittest.TestCase):
         history, final = fit_beta(flow, fx.window, DT, fx.observe, epochs=60, lr=0.5)
         self.assertLess(final['loss'], history[0]['loss'])
         self.assertLess(abs(final['beta'] - TRUE_BETA) / TRUE_BETA, 0.10, (history[-1], final['beta']))
+
+    def test_scan_finds_true_beta_and_restores_it(self):
+        fx = self.fx
+        flow = fx.flow(0.03)
+        betas = [0.0, 0.04, 0.08, 0.12, 0.16]
+        rows = scan_beta(flow, fx.window, DT, fx.observe, betas, substeps=2, checkpoint=True)
+        self.assertEqual(min(rows, key=lambda r: r['loss'])['beta'], TRUE_BETA)
+        self.assertAlmostEqual(flow.beta.item(), 0.03, places=12)
 
     def test_window_validates_inputs(self):
         fx = self.fx
