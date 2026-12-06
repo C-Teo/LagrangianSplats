@@ -224,5 +224,78 @@ class TestGradientIsolation(unittest.TestCase):
         torch.testing.assert_close(w.initial.x.double(), self.fx.window.initial.x, atol=1e-5, rtol=1e-6)
 
 
+
+class TestOracles(unittest.TestCase):
+    """GT initial circulation (C1) and GT density forcing (C2)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture()
+
+    def test_volumes_from_state_makes_torque_linear_in_forcing(self):
+        fx = self.fx
+        state = fx.window.initial                       # zero circulation: dGamma is buoyancy only
+        rho = fx.flow(0.0, fit=False).density_grid(state)
+        torques = {}
+        for flag in (False, True):
+            flow = VortexFlow(fx.grid, 'periodic', beta_init=TRUE_BETA, dtype=D, volumes_from_state=flag)
+            for c in (1.0, 3.0):
+                torques[flag, c] = flow.rates(state, flow.fields(state, c * rho))[1]
+        # Own-splat volumes: torque scales with the forcing. Forcing-based volumes: invariant.
+        torch.testing.assert_close(torques[True, 3.0], 3 * torques[True, 1.0])
+        torch.testing.assert_close(torques[False, 3.0], torques[False, 1.0], rtol=1e-6, atol=1e-12)
+        self.assertGreater(torques[True, 1.0].abs().max().item(), 0)
+
+    def test_forcing_with_own_splat_matches_unforced_euler_step(self):
+        fx = self.fx
+        flow = VortexFlow(fx.grid, 'periodic', beta_init=TRUE_BETA, dtype=D, volumes_from_state=True)
+        w = Window(0, 1, fx.window.initial, {}, Appearance(*(getattr(fx.window.appearance, k)[:120] for k in
+                   ('features_dc', 'features_rest', 'opacity', 'scaling', 'rotation'))))
+        rho0 = flow.density_grid(w.initial)
+        blank = lambda frame, centres, need_grad: (0.0, None)
+        with torch.no_grad():
+            _, _, forced = window_loss(flow, w, DT, blank, backward=False, keep_states=True, integrator='euler',
+                                       forcing={0: rho0, 1: rho0})
+            free, _ = flow.step(w.initial, DT, integrator='euler')
+        torch.testing.assert_close(forced[0].x, free.x)
+        torch.testing.assert_close(forced[0].gamma, free.gamma)
+        with self.assertRaises(ValueError):
+            window_loss(flow, w, DT, blank, backward=False, forcing={0: rho0})
+
+    def test_forced_gradient_matches_finite_difference(self):
+        fx = self.fx
+        flow = VortexFlow(fx.grid, 'periodic', beta_init=2 * TRUE_BETA, dtype=D, volumes_from_state=True)
+        with torch.no_grad():
+            rho = flow.density_grid(fx.window.initial)
+        forcing = {t: rho * (1 + 0.1 * t) for t in range(0, 4)}
+        check = finite_difference_check(flow, fx.window, DT, fx.observe, eps=1e-4, substeps=2, checkpoint=True,
+                                        forcing=forcing)
+        self.assertGreater(abs(check['autograd']), 1e-8)
+        self.assertLess(check['relative_error'], 1e-4, check)
+
+    def test_with_initial_circulation(self):
+        from vortex_gaussians.train_vortex import with_initial_circulation
+        fx = self.fx
+        gamma = torch.randn(fx.window.initial.x.shape, generator=torch.Generator().manual_seed(3), dtype=D)
+        w = with_initial_circulation(fx.window, gamma)
+        torch.testing.assert_close(w.initial.gamma, gamma)
+        torch.testing.assert_close(w.initial.x, fx.window.initial.x)
+        self.assertIs(w.inflow, fx.window.inflow)
+        with self.assertRaises(ValueError):
+            with_initial_circulation(fx.window, gamma[:5])
+
+    def test_gt_circulation_of_solid_body_rotation(self):
+        from vortex_gaussians.train_vortex import gt_circulation
+        grid = Grid((10, 10, 10))
+        P = grid.points(dtype=D)
+        c = P.reshape(-1, 3).mean(0)
+        omega_axis = torch.tensor([0.0, 1.0, 0.0], dtype=D)               # v = W x r, curl v = 2W
+        v = torch.linalg.cross(omega_axis.expand_as(P), P - c, dim=-1) * 0.5
+        x = P[2:-2, 2:-2, 2:-2].reshape(-1, 3)                           # one particle per interior node
+        gamma = gt_circulation(x, v, grid)
+        expected = omega_axis * grid.cell_volume                          # curl = 1 along y, one particle per cell
+        torch.testing.assert_close(gamma, expected.expand_as(gamma), rtol=1e-6, atol=1e-9)
+
+
 if __name__ == '__main__':
     unittest.main()

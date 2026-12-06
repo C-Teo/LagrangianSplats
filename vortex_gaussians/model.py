@@ -41,8 +41,12 @@ class VortexFlow(nn.Module):
     def __init__(self, grid: Grid, boundary: str = 'free', *, beta_init=0.0, nu_init=0.0, kappa_init=0.0,
                  fit_beta=True, fit_nu=False, fit_kappa=False, up_axis=1, correction: nn.Module | None = None,
                  gamma_clip: float | None = None, rho_floor: float = 1e-3, volume_max: float | None = None,
-                 max_groups: int = 8, device=None, dtype=torch.float32):
+                 max_groups: int = 8, volumes_from_state: bool = False, device=None, dtype=torch.float32):
         super().__init__()
+        # With a conditioning density (fields(state, rho)), particle volumes mass / rho(x) come
+        # from that density by default; volumes_from_state takes them from the particles' own
+        # splat instead, so an external rho only supplies the torque's density gradient.
+        self.volumes_from_state = volumes_from_state
         self.grid, self.up_axis = grid, up_axis
         self.gamma_clip, self.rho_floor, self.volume_max, self.max_groups = gamma_clip, rho_floor, volume_max, max_groups
         self.poisson = SpectralPoisson(grid, boundary, device=device, dtype=dtype)
@@ -103,6 +107,8 @@ class VortexFlow(nn.Module):
             out['correction_penalty'] = (v_corr ** 2).mean()
         if rho is None:
             rho = self.density_grid(state)
+        elif self.volumes_from_state and state.mass is not None:
+            out['rho_volume'] = self.density_grid(state)
         out.update(v=v, grad=grad, rho=rho)
         return out
 
@@ -123,7 +129,7 @@ class VortexFlow(nn.Module):
         grad_x = sample_trilinear(grad.reshape(*self.grid.shape, 9), x, self.grid).view(-1, 3, 3)
         dgamma = stretching(grad_x, state.gamma)
         if rho is not None:
-            vol = self.volumes(state, sample_trilinear(rho, x, self.grid))
+            vol = self.volumes(state, sample_trilinear(f.get('rho_volume', rho), x, self.grid))
             if vol is not None:
                 grad_rho = sample_trilinear(grid_gradient(rho, self.grid), x, self.grid)
                 dgamma = dgamma + self.beta * vol[:, None] * baroclinic(grad_rho, self.up_axis)

@@ -140,15 +140,18 @@ class Window:
         return range(self.start + 1, self.start + self.frames + 1)
 
 
-def advance(flow, state: VortexState, dt: float, *, checkpoint: bool = False, integrator: str = 'midpoint'):
-    """flow.step, optionally recomputed in backward instead of storing its activations."""
+def advance(flow, state: VortexState, dt: float, *, checkpoint: bool = False, integrator: str = 'midpoint',
+            rho: torch.Tensor | None = None):
+    """flow.step, optionally recomputed in backward instead of storing its activations.
+
+    rho: optional conditioning density grid held fixed over the step (no gradient)."""
     if not checkpoint:
-        return flow.step(state, dt, integrator=integrator)
+        return flow.step(state, dt, rho=rho, integrator=integrator)
     present = [k for k in STATE_FIELDS if getattr(state, k) is not None]
 
     def run(*tensors):
         s = VortexState(**({k: None for k in STATE_FIELDS} | dict(zip(present, tensors))))
-        new, info = flow.step(s, dt, integrator=integrator)
+        new, info = flow.step(s, dt, rho=rho, integrator=integrator)
         return tuple(getattr(new, k) for k in present), info
 
     out, info = torch_checkpoint(run, *(getattr(state, k) for k in present), use_reentrant=False)
@@ -186,20 +189,32 @@ def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_
 
 def window_loss(flow, window: Window, dt: float, observe: Observe, *, backward: bool = True,
                 substeps: int = 1, checkpoint: bool = False, integrator: str = 'midpoint',
-                keep_states: bool = False):
+                keep_states: bool = False, forcing: dict | None = None):
     """Roll the window out, observe every frame and (optionally) backpropagate into flow.
+
+    forcing: optional {frame: density grid} for frames start..start+frames. The torque then
+    uses this density (linearly interpolated to each substep's midpoint time) instead of the
+    particles' own splat, e.g. the GT density as an oracle.
 
     Returns (total loss, per-frame records[, states per observed frame])."""
     if substeps < 1:
         raise ValueError('substeps must be >= 1')
+    if forcing is not None:
+        needed = [t for t in range(window.start, window.start + window.frames + 1) if t not in forcing]
+        if needed:
+            raise ValueError(f'Forcing density missing for frames {needed}')
     records, centres, grads, states = [], [], [], []
     state = window.initial
     with torch.set_grad_enabled(backward):
         for frame in window.observed_frames:
             cfl = 0.0
-            for _ in range(substeps):
+            for k in range(substeps):
+                rho = None
+                if forcing is not None:
+                    a = (k + 0.5) / substeps
+                    rho = torch.lerp(forcing[frame - 1], forcing[frame], a)
                 state, info = advance(flow, state, dt / substeps, checkpoint=checkpoint and backward,
-                                      integrator=integrator)
+                                      integrator=integrator, rho=rho)
                 cfl = max(cfl, info['cfl_velocity'])
                 if not math.isfinite(info['max_gamma']) or not torch.isfinite(state.x).all():
                     raise RuntimeError(f'Non-finite state while stepping to frame {frame}')
@@ -348,6 +363,31 @@ def frame_cameras(data_dir, settings, scene_metadata, frame, split, limit=None):
     return cams
 
 
+def with_initial_circulation(window: Window, gamma: torch.Tensor) -> Window:
+    """The same window with the initial particles carrying circulation gamma [N, 3]."""
+    s = window.initial
+    if gamma.shape != s.x.shape:
+        raise ValueError(f'Circulation {tuple(gamma.shape)} for {s.n} particles')
+    initial = VortexState(s.x, gamma.to(s.x), s.s2, s.mass, s.s2_rho, s.volume)
+    return Window(window.start, window.frames, initial, window.inflow, window.appearance)
+
+
+def gt_frames(gt_dir, frames, lengths, grid_scale, device):
+    """{frame: (velocity [Nx,Ny,Nz,3], density [Nx,Ny,Nz])} from ScalarSyn GT on the solver grid."""
+    from analysis.stage2_scalarsyn import load_frames
+    data, _ = load_frames(gt_dir, sorted(frames), tuple(lengths), grid_scale, device)
+    return {t: (v.to(device), rho.to(device)) for t, (v, rho) in data.items()}
+
+
+def gt_circulation(x, velocity, grid):
+    """Per-particle circulation that carries the GT vorticity: each grid cell's vorticity x cell
+    volume, shared among the particles in it (as in analysis/stage2_scalarsyn.py)."""
+    from analysis.stage1_gt_fit import curl_from_grad, grad_v
+    from analysis.stage2_scalarsyn import source_share
+    omega = curl_from_grad(grad_v(velocity, grid.h))
+    return source_share(x, omega.to(x), grid)
+
+
 def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2, rho_scale=1.3e7,
                    split='train', max_cameras=None, inflow=True):
     """Window, cameras and CUDA renderer for a ScalarSyn baseline run (CUDA only).
@@ -424,6 +464,11 @@ def main():
     p.add_argument('--integrator', choices=('midpoint', 'euler'), default='midpoint')
     p.add_argument('--no-checkpoint', action='store_true')
     p.add_argument('--no-inflow', action='store_true', help='Ablation: skip inflow groups')
+    p.add_argument('--init-circulation', choices=('zero', 'gt'), default='zero',
+                   help='Oracle C1: start from the GT vorticity at the start frame')
+    p.add_argument('--forcing', choices=('splat', 'gt'), default='splat',
+                   help='Oracle C2: buoyancy torque from the GT density instead of the particle splat')
+    p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
     p.add_argument('--fd-check', action='store_true', help='Compare autograd and finite-difference gradients first')
     p.add_argument('--fd-eps', type=float, default=1e-2)
     p.add_argument('--scan', type=float, nargs=3, metavar=('LO', 'HI', 'N'),
@@ -445,8 +490,16 @@ def main():
     shape, inflow, missing, device, origin = (grid.shape, window.inflow, setup.missing_inflow, setup.device,
                                               setup.origin)
     observe = image_observer(cameras, window.appearance, render, to_world)
-    flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device)
-    kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator)
+    gt = None
+    if args.init_circulation == 'gt' or args.forcing == 'gt':
+        gt = gt_frames(args.gt_dir, range(args.start, args.start + args.frames + 1), setup.lengths,
+                       args.grid_scale, device)
+    if args.init_circulation == 'gt':
+        window = with_initial_circulation(window, gt_circulation(window.initial.x, gt[args.start][0], grid))
+    flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device,
+                      volumes_from_state=args.forcing == 'gt')
+    kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator,
+              forcing={t: rho for t, (_, rho) in gt.items()} if args.forcing == 'gt' else None)
 
     print(f'window frames {args.start}->{args.start + args.frames}: {window.initial.n} initial particles, '
           f'{len(inflow)} inflow groups ({window.appearance.n} total), '
@@ -455,7 +508,8 @@ def main():
               'grid': shape, 'boundary': args.boundary, 'dt': dt, 'substeps': args.substeps,
               'rho_scale': args.rho_scale, 'beta_init': args.beta, 'lr': args.lr, 'epochs': args.epochs,
               'initial_particles': window.initial.n, 'inflow_births': sorted(inflow),
-              'missing_inflow_births': missing, 'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
+              'missing_inflow_births': missing, 'init_circulation': args.init_circulation,
+              'forcing': args.forcing, 'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fd_check:
         report['fd_check'] = finite_difference_check(flow, window, dt, observe, eps=args.fd_eps, **kw)
@@ -474,7 +528,7 @@ def main():
     # Velocity grids and first/last renders at the fitted beta, for evaluation and a visual check.
     with torch.no_grad():
         _, _, states = window_loss(flow, window, dt, observe, backward=False, keep_states=True,
-                                   substeps=args.substeps, integrator=args.integrator)
+                                   substeps=args.substeps, integrator=args.integrator, forcing=kw['forcing'])
         grids = {t: flow.fields(s)['v'].cpu() for t, s in zip(window.observed_frames, states)}
         torch.save({'grid_shape': shape, 'h': grid.h, 'origin': origin, 'velocity': grids},
                    args.out / 'velocity_grids.pt')
