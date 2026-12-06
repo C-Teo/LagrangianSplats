@@ -1,0 +1,448 @@
+"""Stage 2 training loop, smallest version (Plan 2, section 2.1): fit beta from video.
+
+One window of `frames` steps starting at frame `start`:
+  - the baseline's Gaussians at `start` enter with zero circulation (the plume starts from rest);
+  - the baseline's inflow groups enter with zero circulation right after the step that reaches
+    their birth frame, so the rendered smoke keeps up with the source;
+  - the vortex flow advances one frame per step (optionally in substeps), and after each step
+    every training camera of that frame is rendered from the moved centres;
+  - the image L1, summed over cameras and frames, is backpropagated through the whole rollout
+    into beta only. Appearance (colour, opacity, scale, rotation) stays at the baseline's values.
+
+Gradient path: each frame's image loss is differentiated with respect to the particle centres
+on its own, so render graphs are freed at once. The rollout is then backpropagated a single
+time with those centre gradients (a vector-Jacobian product). With `checkpoint=True` every
+step is recomputed during backward instead of being stored, which bounds memory.
+
+The renderer is injected (`render(camera, gaussians) -> [3, H, W]`), so everything except
+`main()` runs on CPU with a stand-in renderer (tests/test_train_vortex.py). `main()` connects
+the CUDA rasterizer, ScalarSyn cameras and a baseline run.
+
+    uv run --no-sync python -m vortex_gaussians.train_vortex \\
+        --baseline log/stage1/orig_lam0.1/seed0_... --start 0 --frames 10 --epochs 20 --fd-check
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, fields
+from types import SimpleNamespace
+from typing import Callable
+
+import torch
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
+
+from .dynamics import VortexState
+from .video import state_from_gaussians, world_positions
+
+STATE_FIELDS = tuple(f.name for f in fields(VortexState))
+
+
+# ---- appearance -------------------------------------------------------------------------------
+
+@dataclass
+class Appearance:
+    """Raw (pre-activation) appearance of every particle the window will hold, in state order:
+    the initial Gaussians first, then each inflow group in birth order."""
+    features_dc: torch.Tensor     # [N, 1, 3]
+    features_rest: torch.Tensor   # [N, K, 3]
+    opacity: torch.Tensor         # [N, 1]   (logit)
+    scaling: torch.Tensor         # [N, 3]   (log)
+    rotation: torch.Tensor        # [N, 4]   (unnormalised quaternion)
+    sh_degree: int = 0
+
+    @property
+    def n(self) -> int:
+        return self.opacity.shape[0]
+
+    def cat(self, other: 'Appearance') -> 'Appearance':
+        if self.sh_degree != other.sh_degree:
+            raise ValueError('Appearance groups must share the SH degree')
+        return Appearance(*(torch.cat([getattr(self, k), getattr(other, k)])
+                            for k in ('features_dc', 'features_rest', 'opacity', 'scaling', 'rotation')),
+                          sh_degree=self.sh_degree)
+
+    def view(self, xyz: torch.Tensor) -> 'RenderGaussians':
+        """The first len(xyz) particles at world positions xyz, in the renderer's interface."""
+        if len(xyz) > self.n:
+            raise ValueError(f'{len(xyz)} positions for {self.n} particles with appearance')
+        return RenderGaussians(xyz, self, len(xyz))
+
+
+class RenderGaussians:
+    """What gaussian_renderer.render reads from a GaussianModel on its coarse path."""
+    scaling_activation = staticmethod(torch.exp)
+    opacity_activation = staticmethod(torch.sigmoid)
+    rotation_activation = staticmethod(F.normalize)
+
+    def __init__(self, xyz, appearance: Appearance, n: int):
+        self.get_xyz = xyz
+        self._features_dc = appearance.features_dc[:n]
+        self._features_rest = appearance.features_rest[:n]
+        self._opacity = appearance.opacity[:n]
+        self._scaling = appearance.scaling[:n]
+        self._rotation = appearance.rotation[:n]
+        self.active_sh_degree = appearance.sh_degree
+        self._deformation_table = torch.empty(0)
+
+    @property
+    def get_features(self):
+        return torch.cat((self._features_dc, self._features_rest), dim=1)
+
+    @property
+    def get_opacity(self):
+        return self.opacity_activation(self._opacity)
+
+    @property
+    def get_scaling(self):
+        return self.scaling_activation(self._scaling)
+
+    @property
+    def get_rotation(self):
+        return self.rotation_activation(self._rotation)
+
+
+def particles_from_raw(xyz_world, raw, transform, lengths, *, vortex_sigma, density_sigma, rho_scale,
+                       grid_origin=0):
+    """Zero-circulation vortex state for Gaussians given by world positions and raw appearance."""
+    gaussians = SimpleNamespace(get_xyz=xyz_world, get_opacity=torch.sigmoid(raw.opacity),
+                                get_scaling=torch.exp(raw.scaling))
+    return state_from_gaussians(gaussians, transform, lengths, vortex_sigma=vortex_sigma,
+                                density_sigma=density_sigma, rho_scale=rho_scale, grid_origin=grid_origin)
+
+
+# ---- window -----------------------------------------------------------------------------------
+
+@dataclass
+class Window:
+    start: int                          # anchor frame (state at this frame is `initial`)
+    frames: int                         # number of frame steps; observed frames start+1..start+frames
+    initial: VortexState
+    inflow: dict[int, VortexState]      # birth frame -> zero-circulation group
+    appearance: Appearance
+
+    def __post_init__(self):
+        if self.frames < 1:
+            raise ValueError('A window needs at least one frame step')
+        births = sorted(self.inflow)
+        if births and not all(self.start < b <= self.start + self.frames for b in births):
+            raise ValueError(f'Inflow births {births} must lie in ({self.start}, {self.start + self.frames}]')
+        total = self.initial.n + sum(g.n for g in self.inflow.values())
+        if total != self.appearance.n:
+            raise ValueError(f'Appearance has {self.appearance.n} particles, states have {total}')
+        for g in self.inflow.values():
+            if g.gamma.abs().max() > 0:
+                raise ValueError('Inflow groups must enter with zero circulation')
+
+    @property
+    def observed_frames(self):
+        return range(self.start + 1, self.start + self.frames + 1)
+
+
+def advance(flow, state: VortexState, dt: float, *, checkpoint: bool = False, integrator: str = 'midpoint'):
+    """flow.step, optionally recomputed in backward instead of storing its activations."""
+    if not checkpoint:
+        return flow.step(state, dt, integrator=integrator)
+    present = [k for k in STATE_FIELDS if getattr(state, k) is not None]
+
+    def run(*tensors):
+        s = VortexState(**({k: None for k in STATE_FIELDS} | dict(zip(present, tensors))))
+        new, info = flow.step(s, dt, integrator=integrator)
+        return tuple(getattr(new, k) for k in present), info
+
+    out, info = torch_checkpoint(run, *(getattr(state, k) for k in present), use_reentrant=False)
+    return VortexState(**({k: None for k in STATE_FIELDS} | dict(zip(present, out)))), info
+
+
+Observe = Callable[[int, torch.Tensor, bool], tuple[float, torch.Tensor | None]]
+
+
+def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_world) -> Observe:
+    """observe(frame, centres, need_grad) -> (summed L1 over the frame's cameras, d loss / d centres).
+
+    render(camera, gaussians) returns [3, H, W]; camera.original_image holds the target RGB.
+    to_world maps solver centres to renderer world coordinates (differentiably)."""
+    def observe(frame, centres, need_grad):
+        cams = cameras.get(frame) or []
+        if not cams:
+            raise ValueError(f'No cameras for frame {frame}')
+        total, grad = 0.0, None
+        for cam in cams:
+            c = centres.detach().requires_grad_(need_grad)
+            with torch.set_grad_enabled(need_grad):
+                image = render(cam, appearance.view(to_world(c)))
+                target = cam.original_image[:3].to(image)
+                if target.shape != image.shape:
+                    raise ValueError(f'Target {tuple(target.shape)} vs render {tuple(image.shape)}')
+                loss = F.l1_loss(image, target)
+            if need_grad:
+                (g,) = torch.autograd.grad(loss, c)
+                grad = g if grad is None else grad + g
+            total += float(loss.detach())
+        return total, grad
+    return observe
+
+
+def window_loss(flow, window: Window, dt: float, observe: Observe, *, backward: bool = True,
+                substeps: int = 1, checkpoint: bool = False, integrator: str = 'midpoint',
+                keep_states: bool = False):
+    """Roll the window out, observe every frame and (optionally) backpropagate into flow.
+
+    Returns (total loss, per-frame records[, states per observed frame])."""
+    if substeps < 1:
+        raise ValueError('substeps must be >= 1')
+    records, centres, grads, states = [], [], [], []
+    state = window.initial
+    with torch.set_grad_enabled(backward):
+        for frame in window.observed_frames:
+            cfl = 0.0
+            for _ in range(substeps):
+                state, info = advance(flow, state, dt / substeps, checkpoint=checkpoint and backward,
+                                      integrator=integrator)
+                cfl = max(cfl, info['cfl_velocity'])
+                if not math.isfinite(info['max_gamma']) or not torch.isfinite(state.x).all():
+                    raise RuntimeError(f'Non-finite state while stepping to frame {frame}')
+            if frame in window.inflow:
+                state = state.append(window.inflow[frame])
+            loss, g = observe(frame, state.x, backward)
+            if not math.isfinite(loss):
+                raise RuntimeError(f'Non-finite image loss at frame {frame}')
+            records.append({'frame': frame, 'image_l1': loss, 'particles': state.n, 'max_cfl': cfl,
+                            'max_gamma': info['max_gamma'], 'mean_speed': info['mean_speed']})
+            if keep_states:
+                states.append(state.detach())
+            if backward:
+                centres.append(state.x)
+                grads.append(g)
+        if backward:
+            surrogate = sum((x * g).sum() for x, g in zip(centres, grads))
+            if surrogate.requires_grad:
+                surrogate.backward()
+    total = sum(r['image_l1'] for r in records)
+    return (total, records, states) if keep_states else (total, records)
+
+
+def finite_difference_check(flow, window, dt, observe, *, eps=1e-3, **kwargs):
+    """Compare the autograd gradient of raw beta with a central difference of the window loss."""
+    flow.raw_beta.grad = None
+    loss, _ = window_loss(flow, window, dt, observe, backward=True, **kwargs)
+    autograd = float(flow.raw_beta.grad)
+    flow.raw_beta.grad = None
+    kwargs.pop('checkpoint', None)
+    original = flow.raw_beta.detach().clone()
+    with torch.no_grad():
+        flow.raw_beta.copy_(original + eps)
+        high, _ = window_loss(flow, window, dt, observe, backward=False, **kwargs)
+        flow.raw_beta.copy_(original - eps)
+        low, _ = window_loss(flow, window, dt, observe, backward=False, **kwargs)
+        flow.raw_beta.copy_(original)
+    fd = (high - low) / (2 * eps)
+    scale = max(abs(autograd), abs(fd), 1e-30)
+    return {'loss': loss, 'eps': eps, 'autograd': autograd, 'finite_difference': fd,
+            'relative_error': abs(autograd - fd) / scale}
+
+
+def fit_beta(flow, window, dt, observe, *, epochs: int, lr: float, log=None, **kwargs):
+    """Adam on beta only. Returns (history, final record)."""
+    if not flow.raw_beta.requires_grad:
+        raise ValueError('beta must be trainable')
+    optimizer = torch.optim.Adam([flow.raw_beta], lr=lr)
+    history = []
+    for epoch in range(epochs):
+        optimizer.zero_grad(set_to_none=True)
+        loss, records = window_loss(flow, window, dt, observe, backward=True, **kwargs)
+        grad = flow.raw_beta.grad
+        if grad is None or not torch.isfinite(grad).all():
+            raise RuntimeError(f'Missing or non-finite beta gradient at epoch {epoch}')
+        entry = {'epoch': epoch, 'beta': flow.beta.item(), 'loss': loss, 'raw_beta_gradient': grad.item(),
+                 'max_cfl': max(r['max_cfl'] for r in records), 'per_frame': [r['image_l1'] for r in records]}
+        history.append(entry)
+        if log:
+            log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}  grad {entry['raw_beta_gradient']:+.3e}"
+                f"  cfl {entry['max_cfl']:.2f}")
+        optimizer.step()
+    kwargs.pop('checkpoint', None)
+    with torch.no_grad():
+        loss, records = window_loss(flow, window, dt, observe, backward=False, **kwargs)
+    return history, {'beta': flow.beta.item(), 'loss': loss, 'per_frame': records}
+
+
+# ---- ScalarSyn / baseline loading (CUDA path) -------------------------------------------------
+
+def _raw_appearance(tensors: dict, sh_degree: int) -> Appearance:
+    return Appearance(tensors['_features_dc'], tensors['_features_rest'], tensors['_opacity'],
+                      tensors['_scaling'], tensors['_rotation'], sh_degree=sh_degree)
+
+
+def baseline_inflow_groups(run, first_birth, last_birth, device):
+    """Saved inflow groups born in [first_birth, last_birth], with full raw appearance.
+
+    Like analysis/stage2_scalarsyn.py: each birth frame is read from the earliest window whose
+    interior contains it, from that window's last saved epoch."""
+    groups = {}
+    windows = sorted(run.glob('window_*_*'), key=lambda p: int(p.name.split('_')[1]))
+    for window in windows:
+        paths = list(window.glob('inflow_gaussians_epoch_*.pth'))
+        if not paths:
+            continue
+        latest = max(paths, key=lambda p: int(p.stem.rsplit('_', 1)[1]))
+        saved, *_ = torch.load(latest, map_location=device, weights_only=True)
+        start, end = map(int, window.name.split('_')[1:])
+        for i, (ready, birth) in enumerate(zip(saved['initialized_groups'], saved['group_origin_frames'])):
+            if ready and birth is not None and start < birth < end and birth not in groups \
+                    and first_birth <= birth <= last_birth:
+                groups[birth] = {
+                    '_xyz': saved['xyz_groups'][i].float(),
+                    '_features_dc': saved['features_dc_groups'][i].float(),
+                    '_features_rest': saved['features_rest_groups'][i].float(),
+                    '_opacity': saved['opacity_groups'][i].float(),
+                    '_scaling': saved['scaling_groups'][i].float(),
+                    '_rotation': saved['rotation_groups'][i].float(),
+                }
+    return dict(sorted(groups.items()))
+
+
+def build_window(anchor_tensors, sh_degree, inflow_groups, start, frames, transform, lengths, *,
+                 vortex_sigma, density_sigma, rho_scale, grid_origin):
+    kw = dict(vortex_sigma=vortex_sigma, density_sigma=density_sigma, rho_scale=rho_scale,
+              grid_origin=grid_origin)
+    appearance = _raw_appearance(anchor_tensors, sh_degree)
+    initial = particles_from_raw(anchor_tensors['_xyz'], appearance, transform, lengths, **kw)
+    inflow = {}
+    for birth, tensors in sorted(inflow_groups.items()):
+        raw = _raw_appearance(tensors, sh_degree)
+        inflow[birth] = particles_from_raw(tensors['_xyz'], raw, transform, lengths, **kw)
+        appearance = appearance.cat(raw)
+    return Window(start, frames, initial, inflow, appearance)
+
+
+def frame_cameras(data_dir, settings, scene_metadata, frame, split, limit=None):
+    """All cameras of `split` at `frame`, loaded with their target images."""
+    from analysis.train_stage2_video import load_camera, select_camera
+    cams, index = [], 0
+    while limit is None or index < limit:
+        try:
+            selection = select_camera(data_dir, settings, scene_metadata, frame, index, split)
+        except ValueError as exc:
+            if index and 'camera index' in str(exc):
+                break
+            raise
+        cams.append(load_camera(data_dir, settings, selection)[0])
+        index += 1
+    return cams
+
+
+def main():
+    import argparse
+    import json
+    from pathlib import Path
+
+    from utils.security import harden_runtime
+    harden_runtime()
+
+    from analysis.train_stage2_video import read_anchor, save_rgb, transform_parameters
+    from .model import VortexFlow
+    from .poisson import BOUNDARIES
+    from .splat import Grid
+
+    p = argparse.ArgumentParser(description='Fit beta from multi-view video through a vortex rollout.')
+    p.add_argument('--baseline', type=Path, required=True, help='Run with args.json, frame_gaussians/, window_*/')
+    p.add_argument('--data-dir', type=Path, help='Override the run’s datadir')
+    p.add_argument('--start', type=int, default=0, help='Anchor frame (Gaussians from the baseline)')
+    p.add_argument('--frames', type=int, default=10, help='Frame steps in the window')
+    p.add_argument('--split', choices=('train', 'test'), default='train')
+    p.add_argument('--max-cameras', type=int, help='Cameras per frame (default: all)')
+    p.add_argument('--epochs', type=int, default=20)
+    p.add_argument('--lr', type=float, default=0.05, help='Adam step on raw beta (= beta / 0.01)')
+    p.add_argument('--beta', type=float, default=0.009, help='Initial beta (Stage 1 GT fit)')
+    p.add_argument('--rho-scale', type=float, default=1.3e7)
+    p.add_argument('--grid-scale', type=int, default=2)
+    p.add_argument('--boundary', choices=BOUNDARIES, default='free')
+    p.add_argument('--substeps', type=int, default=1)
+    p.add_argument('--integrator', choices=('midpoint', 'euler'), default='midpoint')
+    p.add_argument('--no-checkpoint', action='store_true')
+    p.add_argument('--no-inflow', action='store_true', help='Ablation: skip inflow groups')
+    p.add_argument('--fd-check', action='store_true', help='Compare autograd and finite-difference gradients first')
+    p.add_argument('--fd-eps', type=float, default=1e-2)
+    p.add_argument('--out', type=Path, default=Path('ref/results/stage2_train_vortex'))
+    args = p.parse_args()
+    if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or args.start < 0:
+        p.error('frames, substeps and grid scale must be positive; start and epochs nonnegative')
+    if not all(map(math.isfinite, (args.lr, args.beta, args.rho_scale))) or min(args.lr, args.rho_scale) <= 0:
+        p.error('Use finite coefficients with positive learning rate and density scale')
+    if not torch.cuda.is_available():
+        p.error('The camera renderer requires CUDA')
+
+    settings = json.loads((args.baseline / 'args.json').read_text())
+    data_dir = args.data_dir or Path(settings['datadir'])
+    scene_metadata = json.loads((data_dir / 'info.json').read_text())
+    lengths = tuple(settings.get(k, n) for k, n in zip(('Nx', 'Ny', 'Nz'), (100, 150, 100)))
+    shape = tuple(int(n) // args.grid_scale for n in lengths)
+    grid = Grid(shape, h=float(args.grid_scale))
+    origin = grid.h / 2
+    dt = float(settings.get('sim_steps', 2))
+    device = torch.device('cuda')
+
+    from gaussian_renderer import render as cuda_render
+    from gaussian_renderer.training import get_background_color
+    from velocity_common.coordinate_transform import CoordinateTransform
+
+    transform = CoordinateTransform(*transform_parameters(scene_metadata, settings), device)
+    checkpoint_path = args.baseline / 'frame_gaussians' / f'frame_{args.start:03d}_gaussian.pth'
+    sh_degree, anchor = read_anchor(checkpoint_path)
+    anchor = {k: v.to(device) for k, v in anchor.items()}
+    inflow = {} if args.no_inflow else baseline_inflow_groups(
+        args.baseline, args.start + 1, args.start + args.frames, device)
+    window = build_window(anchor, sh_degree, inflow, args.start, args.frames, transform, lengths,
+                          vortex_sigma=grid.h, density_sigma=grid.h, rho_scale=args.rho_scale,
+                          grid_origin=origin)
+    missing = [b for b in range(args.start + 1, args.start + args.frames + 1) if b not in inflow]
+    cameras = {t: frame_cameras(data_dir, settings, scene_metadata, t, args.split, args.max_cameras)
+               for t in window.observed_frames}
+    background = get_background_color(SimpleNamespace(**({'white_background': False} | settings)), device)
+    pipe = SimpleNamespace(debug=False, convert_SHs_python=False, compute_cov3D_python=False)
+
+    def render(camera, gaussians):
+        return cuda_render(camera, gaussians, pipe, background, stage='coarse')['render']
+
+    to_world = lambda c: world_positions(c, transform, lengths, origin)
+    observe = image_observer(cameras, window.appearance, render, to_world)
+    flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device)
+    kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator)
+
+    print(f'window frames {args.start}->{args.start + args.frames}: {window.initial.n} initial particles, '
+          f'{len(inflow)} inflow groups ({window.appearance.n} total), '
+          f'{sum(map(len, cameras.values()))} camera images; missing inflow births: {missing or "none"}')
+    report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'split': args.split,
+              'grid': shape, 'boundary': args.boundary, 'dt': dt, 'substeps': args.substeps,
+              'rho_scale': args.rho_scale, 'beta_init': args.beta, 'lr': args.lr, 'epochs': args.epochs,
+              'initial_particles': window.initial.n, 'inflow_births': sorted(inflow),
+              'missing_inflow_births': missing, 'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
+    args.out.mkdir(parents=True, exist_ok=True)
+    if args.fd_check:
+        report['fd_check'] = finite_difference_check(flow, window, dt, observe, eps=args.fd_eps, **kw)
+        print('fd check:', json.dumps(report['fd_check']))
+    torch.cuda.reset_peak_memory_stats()
+    history, final = fit_beta(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, log=print, **kw)
+    report.update(history=history, final=final, peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 2 ** 30)
+
+    # Velocity grids and first/last renders at the fitted beta, for evaluation and a visual check.
+    with torch.no_grad():
+        _, _, states = window_loss(flow, window, dt, observe, backward=False, keep_states=True,
+                                   substeps=args.substeps, integrator=args.integrator)
+        grids = {t: flow.fields(s)['v'].cpu() for t, s in zip(window.observed_frames, states)}
+        torch.save({'grid_shape': shape, 'h': grid.h, 'origin': origin, 'velocity': grids},
+                   args.out / 'velocity_grids.pt')
+        for t, s in ((window.start + 1, states[0]), (window.start + args.frames, states[-1])):
+            cam = cameras[t][0]
+            save_rgb(render(cam, window.appearance.view(to_world(s.x))), args.out / f'rendered_{t:03d}.png')
+            save_rgb(cam.original_image[:3], args.out / f'observed_{t:03d}.png')
+    (args.out / 'fit.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    print(f"beta {args.beta:.6f} -> {final['beta']:.6f}, loss {history[0]['loss']:.6f} -> {final['loss']:.6f}"
+          if history else f"loss {final['loss']:.6f}")
+    print(f'Wrote {args.out}')
+
+
+if __name__ == '__main__':
+    main()
