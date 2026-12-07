@@ -15,8 +15,9 @@ from types import SimpleNamespace
 import torch
 
 from vortex_gaussians import Grid, VortexFlow
-from vortex_gaussians.train_vortex import (Appearance, Window, finite_difference_check, fit_beta, image_observer,
-                                           particles_from_raw, scan_beta, window_loss)
+from vortex_gaussians.train_vortex import (Appearance, Window, finite_difference_check, fit_beta, frozen_positions,
+                                           image_observer, image_scores, particles_from_raw, scan_beta,
+                                           window_loss)
 
 D = torch.float64
 TRUE_BETA = 0.08
@@ -187,6 +188,81 @@ class TestTrainVortex(unittest.TestCase):
         self.assertEqual(trainable, ['raw_beta'])
         self.assertIsNone(fx.window.initial.x.grad)
 
+
+
+class TestStabilityAndPrediction(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture(frames=4, inflow_birth=3)
+
+    def test_truncate_drops_later_inflow_and_appearance(self):
+        w = self.fx.window
+        short = w.truncate(2)
+        self.assertEqual((short.frames, list(short.inflow)), (2, []))
+        self.assertEqual(short.appearance.n, w.initial.n)
+        self.assertTrue(torch.equal(short.appearance.opacity, w.appearance.opacity[:w.initial.n]))
+        self.assertEqual(w.truncate(3).appearance.n, w.appearance.n)
+        with self.assertRaises(ValueError):
+            w.truncate(5)
+
+    def test_adaptive_substeps_match_fixed_and_grow_with_speed(self):
+        fx = self.fx
+        flow = fx.flow(4 * TRUE_BETA, fit=False)
+        with torch.no_grad():
+            fixed, fixed_rec = window_loss(flow, fx.window, DT, fx.observe, backward=False, substeps=2)
+            loose, loose_rec = window_loss(flow, fx.window, DT, fx.observe, backward=False, substeps=2,
+                                           max_cfl=1e6)
+            tight, tight_rec = window_loss(flow, fx.window, DT, fx.observe, backward=False, substeps=1,
+                                           max_cfl=0.01, max_substeps=10 ** 4)
+        self.assertEqual(fixed, loose)                          # a loose limit never adds substeps
+        self.assertEqual([r['substeps'] for r in loose_rec], [2] * 4)
+        counts = [r['substeps'] for r in tight_rec]
+        self.assertEqual(counts[0], 1)                          # starts from rest: one substep is enough
+        self.assertTrue(all(c > 1 for c in counts[1:]))
+        self.assertEqual(counts, sorted(counts))                # the plume accelerates
+        self.assertTrue(all(r['max_cfl'] <= 0.01 * 1.25 for r in tight_rec))
+        with torch.no_grad(), self.assertRaisesRegex(RuntimeError, 'substeps'):
+            window_loss(flow, fx.window, DT, fx.observe, backward=False, max_cfl=1e-6, max_substeps=2)
+
+    def test_adaptive_gradient_matches_finite_difference(self):
+        fx = self.fx
+        r = finite_difference_check(fx.flow(1.5 * TRUE_BETA), fx.window, DT, fx.observe, eps=1e-4,
+                                    substeps=1, max_cfl=0.05)
+        self.assertLess(r['relative_error'], 1e-3)
+
+    def test_scan_records_diverged_betas_and_restores_beta(self):
+        fx = self.fx
+        flow = fx.flow(TRUE_BETA)
+        logged = []
+        rows = scan_beta(flow, fx.window, DT, fx.observe, [0.0, TRUE_BETA, 50.0], log=logged.append,
+                         max_cfl=0.02, max_substeps=8)
+        self.assertIsNotNone(rows[1]['loss'])
+        self.assertIsNone(rows[2]['loss'])
+        self.assertIn('substeps', rows[2]['error'])
+        self.assertEqual(len(logged), 3)
+        self.assertAlmostEqual(flow.beta.item(), TRUE_BETA, places=12)
+
+    def test_frozen_positions_hold_last_state_and_add_inflow(self):
+        w = self.fx.window
+        last = w.initial.x + 1.0
+        frozen = frozen_positions(w, 1, last)
+        self.assertEqual(sorted(frozen), [2, 3, 4])
+        self.assertTrue(torch.equal(frozen[2], last))
+        self.assertTrue(torch.equal(frozen[3], torch.cat([last, w.inflow[3].x])))
+        self.assertTrue(torch.equal(frozen[4], frozen[3]))
+
+    def test_image_scores_perfect_and_imperfect(self):
+        fx = self.fx
+        flow = fx.flow(TRUE_BETA, fit=False)
+        with torch.no_grad():
+            _, _, states = window_loss(flow, fx.window, DT, fx.observe, backward=False, keep_states=True)
+        exact = {t: s.x for t, s in zip(fx.window.observed_frames, states)}
+        sc = image_scores(exact, fx.cameras, fx.window.appearance, soft_render, lambda c: c)
+        self.assertEqual(sorted(sc), [1, 2, 3, 4])
+        self.assertTrue(all(v['cameras'] == 2 and v['psnr'] > 40 for v in sc.values()))
+        frozen = frozen_positions(fx.window, 1, states[0].x)
+        sf = image_scores(frozen, fx.cameras, fx.window.appearance, soft_render, lambda c: c)
+        self.assertLess(sf[4]['psnr'], sc[4]['psnr'])
 
 
 class TestGradientIsolation(unittest.TestCase):

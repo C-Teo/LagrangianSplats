@@ -63,6 +63,11 @@ class Appearance:
                             for k in ('features_dc', 'features_rest', 'opacity', 'scaling', 'rotation')),
                           sh_degree=self.sh_degree)
 
+    def head(self, n: int) -> 'Appearance':
+        """The first n particles."""
+        return Appearance(*(getattr(self, k)[:n] for k in ('features_dc', 'features_rest', 'opacity',
+                                                             'scaling', 'rotation')), sh_degree=self.sh_degree)
+
     def view(self, xyz: torch.Tensor) -> 'RenderGaussians':
         """The first len(xyz) particles at world positions xyz, in the renderer's interface."""
         if len(xyz) > self.n:
@@ -139,6 +144,14 @@ class Window:
     def observed_frames(self):
         return range(self.start + 1, self.start + self.frames + 1)
 
+    def truncate(self, frames: int) -> 'Window':
+        """The first `frames` steps of this window: later inflow groups and their appearance dropped."""
+        if not 1 <= frames <= self.frames:
+            raise ValueError(f'Cannot truncate a {self.frames}-step window to {frames} steps')
+        inflow = {b: g for b, g in self.inflow.items() if b <= self.start + frames}
+        n = self.initial.n + sum(g.n for g in inflow.values())
+        return Window(self.start, frames, self.initial, inflow, self.appearance.head(n))
+
 
 def advance(flow, state: VortexState, dt: float, *, checkpoint: bool = False, integrator: str = 'midpoint',
             rho: torch.Tensor | None = None):
@@ -189,31 +202,51 @@ def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_
 
 def window_loss(flow, window: Window, dt: float, observe: Observe, *, backward: bool = True,
                 substeps: int = 1, checkpoint: bool = False, integrator: str = 'midpoint',
-                keep_states: bool = False, forcing: dict | None = None):
+                keep_states: bool = False, forcing: dict | None = None, max_cfl: float | None = None,
+                max_substeps: int = 64):
     """Roll the window out, observe every frame and (optionally) backpropagate into flow.
 
     forcing: optional {frame: density grid} for frames start..start+frames. The torque then
     uses this density (linearly interpolated to each substep's midpoint time) instead of the
     particles' own splat, e.g. the GT density as an oracle.
 
+    max_cfl: adaptive substepping. Each frame uses at least `substeps` equal substeps, and more
+    when the grid speed at the start of the frame (one extra Poisson solve, no gradient) would
+    give a CFL above max_cfl per substep; at most max_substeps (RuntimeError beyond). A flow
+    that accelerates within the frame can still exceed max_cfl somewhat. The count is a
+    discrete choice, so the loss is piecewise smooth in beta across count changes.
+
     Returns (total loss, per-frame records[, states per observed frame])."""
-    if substeps < 1:
-        raise ValueError('substeps must be >= 1')
+    if substeps < 1 or max_substeps < substeps:
+        raise ValueError('Need 1 <= substeps <= max_substeps')
+    if max_cfl is not None and not max_cfl > 0:
+        raise ValueError('max_cfl must be positive')
     if forcing is not None:
         needed = [t for t in range(window.start, window.start + window.frames + 1) if t not in forcing]
         if needed:
             raise ValueError(f'Forcing density missing for frames {needed}')
     records, centres, grads, states = [], [], [], []
     state = window.initial
+    count = substeps
     with torch.set_grad_enabled(backward):
         for frame in window.observed_frames:
+            if max_cfl is not None:
+                with torch.no_grad():
+                    speed = float(flow.fields(state.detach())['v'].norm(dim=-1).max())
+                need = math.ceil(speed * dt / (flow.grid.h * max_cfl) - 1e-9)
+                if not math.isfinite(speed):
+                    raise RuntimeError(f'Non-finite velocity before frame {frame}')
+                if need > max_substeps:
+                    raise RuntimeError(f'Frame {frame} needs {need} substeps (> {max_substeps}) '
+                                       f'for CFL {max_cfl}')
+                count = max(substeps, need)
             cfl = 0.0
-            for k in range(substeps):
+            for k in range(count):
                 rho = None
                 if forcing is not None:
-                    a = (k + 0.5) / substeps
+                    a = (k + 0.5) / count
                     rho = torch.lerp(forcing[frame - 1], forcing[frame], a)
-                state, info = advance(flow, state, dt / substeps, checkpoint=checkpoint and backward,
+                state, info = advance(flow, state, dt / count, checkpoint=checkpoint and backward,
                                       integrator=integrator, rho=rho)
                 cfl = max(cfl, info['cfl_velocity'])
                 if not math.isfinite(info['max_gamma']) or not torch.isfinite(state.x).all():
@@ -224,7 +257,7 @@ def window_loss(flow, window: Window, dt: float, observe: Observe, *, backward: 
             if not math.isfinite(loss):
                 raise RuntimeError(f'Non-finite image loss at frame {frame}')
             records.append({'frame': frame, 'image_l1': loss, 'particles': state.n, 'max_cfl': cfl,
-                            'max_gamma': info['max_gamma'], 'mean_speed': info['mean_speed']})
+                            'substeps': count, 'max_gamma': info['max_gamma'], 'mean_speed': info['mean_speed']})
             if keep_states:
                 states.append(state.detach())
             if backward:
@@ -258,18 +291,33 @@ def finite_difference_check(flow, window, dt, observe, *, eps=1e-3, **kwargs):
             'relative_error': abs(autograd - fd) / scale}
 
 
-def scan_beta(flow, window, dt, observe, betas, **kwargs):
-    """Window loss at each beta (forward only, no gradient). Restores beta afterwards."""
+def scan_beta(flow, window, dt, observe, betas, *, log=None, **kwargs):
+    """Window loss at each beta (forward only, no gradient). Restores beta afterwards.
+
+    A beta whose rollout diverges (non-finite state, too many substeps) gets loss None and the
+    error message instead of stopping the scan."""
     kwargs.pop('checkpoint', None)
     original = flow.raw_beta.detach().clone()
     rows = []
-    with torch.no_grad():
-        for beta in betas:
-            flow.raw_beta.copy_(torch.as_tensor(beta / flow.BETA_SCALE))
-            loss, records = window_loss(flow, window, dt, observe, backward=False, **kwargs)
-            rows.append({'beta': float(beta), 'loss': loss, 'per_frame': [r['image_l1'] for r in records],
-                         'max_cfl': max(r['max_cfl'] for r in records)})
-        flow.raw_beta.copy_(original)
+    try:
+        with torch.no_grad():
+            for beta in betas:
+                flow.raw_beta.copy_(torch.as_tensor(beta / flow.BETA_SCALE))
+                try:
+                    loss, records = window_loss(flow, window, dt, observe, backward=False, **kwargs)
+                except RuntimeError as exc:
+                    rows.append({'beta': float(beta), 'loss': None, 'error': str(exc)})
+                else:
+                    rows.append({'beta': float(beta), 'loss': loss, 'per_frame': [r['image_l1'] for r in records],
+                                 'max_cfl': max(r['max_cfl'] for r in records),
+                                 'max_substeps': max(r['substeps'] for r in records)})
+                if log:
+                    r = rows[-1]
+                    log(f"scan beta {r['beta']:.5f}: " + (f"loss {r['loss']:.6f}" if r['loss'] is not None
+                                                           else f"diverged ({r['error']})"))
+    finally:
+        with torch.no_grad():
+            flow.raw_beta.copy_(original)
     return rows
 
 
@@ -296,6 +344,38 @@ def fit_beta(flow, window, dt, observe, *, epochs: int, lr: float, log=None, **k
     with torch.no_grad():
         loss, records = window_loss(flow, window, dt, observe, backward=False, **kwargs)
     return history, {'beta': flow.beta.item(), 'loss': loss, 'per_frame': records}
+
+
+# ---- prediction past the fitted window --------------------------------------------------------
+
+def frozen_positions(window: Window, fit_frames: int, last_x: torch.Tensor) -> dict[int, torch.Tensor]:
+    """No-dynamics extrapolation: the particles stay where they were at the last fitted frame,
+    and each later inflow group appears (and stays) at its birth position.
+
+    Returns {frame: centres} for frames start+fit_frames+1 .. start+frames."""
+    out, x = {}, last_x.detach()
+    for frame in range(window.start + fit_frames + 1, window.start + window.frames + 1):
+        if frame in window.inflow:
+            x = torch.cat([x, window.inflow[frame].x.to(x)])
+        out[frame] = x
+    return out
+
+
+def image_scores(positions: dict[int, torch.Tensor], cameras: dict[int, list], appearance: Appearance,
+                 render, to_world) -> dict[int, dict]:
+    """Per frame, mean image L1 and PSNR over the frame's cameras (images in [0, 1])."""
+    scores = {}
+    with torch.no_grad():
+        for frame, x in positions.items():
+            l1, psnr = [], []
+            for cam in cameras.get(frame) or []:
+                image = render(cam, appearance.view(to_world(x))).clamp(0, 1)
+                target = cam.original_image[:3].to(image).clamp(0, 1)
+                l1.append(float((image - target).abs().mean()))
+                psnr.append(float(-10 * torch.log10((image - target).square().mean().clamp_min(1e-10))))
+            if l1:
+                scores[frame] = {'l1': sum(l1) / len(l1), 'psnr': sum(psnr) / len(psnr), 'cameras': len(l1)}
+    return scores
 
 
 # ---- ScalarSyn / baseline loading (CUDA path) -------------------------------------------------
@@ -393,7 +473,8 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
     """Window, cameras and CUDA renderer for a ScalarSyn baseline run (CUDA only).
 
     Returns a namespace with grid, dt, window, cameras, render(camera, gaussians),
-    to_world(centres), transform, lengths, origin, settings, missing_inflow and device."""
+    to_world(centres), load_cameras(frames, split, limit=None), transform, lengths, origin,
+    settings, missing_inflow and device."""
     import json
     from pathlib import Path
 
@@ -432,6 +513,8 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
         grid=grid, dt=dt, window=window, cameras=cameras, render=render, transform=transform,
         lengths=lengths, origin=origin, settings=settings, device=device,
         to_world=lambda c: world_positions(c, transform, lengths, origin),
+        load_cameras=lambda frames, split_, limit=None: {
+            t: frame_cameras(data_dir, settings, scene_metadata, t, split_, limit) for t in frames},
         missing_inflow=[b for b in range(start + 1, start + frames + 1) if b not in groups])
 
 
@@ -460,7 +543,11 @@ def main():
     p.add_argument('--rho-scale', type=float, default=1.3e7)
     p.add_argument('--grid-scale', type=int, default=2)
     p.add_argument('--boundary', choices=BOUNDARIES, default='free')
-    p.add_argument('--substeps', type=int, default=1)
+    p.add_argument('--substeps', type=int, default=1, help='Minimum substeps per frame')
+    p.add_argument('--max-cfl', type=float, help='Add substeps so each keeps CFL below this (adaptive)')
+    p.add_argument('--max-substeps', type=int, default=64)
+    p.add_argument('--predict', type=int, default=0,
+                   help='After fitting, roll out this many further frames and score them (train and test views)')
     p.add_argument('--integrator', choices=('midpoint', 'euler'), default='midpoint')
     p.add_argument('--no-checkpoint', action='store_true')
     p.add_argument('--no-inflow', action='store_true', help='Ablation: skip inflow groups')
@@ -475,37 +562,49 @@ def main():
                    help='Also evaluate the loss at N evenly spaced beta values in [LO, HI] (forward only)')
     p.add_argument('--out', type=Path, default=Path('ref/results/stage2_train_vortex'))
     args = p.parse_args()
-    if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or args.start < 0:
-        p.error('frames, substeps and grid scale must be positive; start and epochs nonnegative')
+    if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
+        p.error('frames, substeps and grid scale must be positive; start, epochs and predict nonnegative')
+    if args.max_cfl is not None and not (math.isfinite(args.max_cfl) and args.max_cfl > 0):
+        p.error('--max-cfl must be positive')
+    if args.max_substeps < args.substeps:
+        p.error('--max-substeps must be at least --substeps')
     if not all(map(math.isfinite, (args.lr, args.beta, args.rho_scale))) or min(args.lr, args.rho_scale) <= 0:
         p.error('Use finite coefficients with positive learning rate and density scale')
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')
 
-    setup = load_scalarsyn(args.baseline, args.data_dir, args.start, args.frames, grid_scale=args.grid_scale,
+    total = args.frames + args.predict
+    setup = load_scalarsyn(args.baseline, args.data_dir, args.start, total, grid_scale=args.grid_scale,
                            rho_scale=args.rho_scale, split=args.split, max_cameras=args.max_cameras,
                            inflow=not args.no_inflow)
-    grid, dt, window, cameras, render, to_world = (setup.grid, setup.dt, setup.window, setup.cameras,
-                                                   setup.render, setup.to_world)
-    shape, inflow, missing, device, origin = (grid.shape, window.inflow, setup.missing_inflow, setup.device,
-                                              setup.origin)
-    observe = image_observer(cameras, window.appearance, render, to_world)
+    grid, dt, full, cameras, render, to_world = (setup.grid, setup.dt, setup.window, setup.cameras,
+                                                 setup.render, setup.to_world)
+    shape, device, origin = grid.shape, setup.device, setup.origin
     gt = None
     if args.init_circulation == 'gt' or args.forcing == 'gt':
-        gt = gt_frames(args.gt_dir, range(args.start, args.start + args.frames + 1), setup.lengths,
+        gt = gt_frames(args.gt_dir, range(args.start, args.start + total + 1), setup.lengths,
                        args.grid_scale, device)
     if args.init_circulation == 'gt':
-        window = with_initial_circulation(window, gt_circulation(window.initial.x, gt[args.start][0], grid))
+        full = with_initial_circulation(full, gt_circulation(full.initial.x, gt[args.start][0], grid))
+    window = full.truncate(args.frames)          # the fitted part; full adds the predicted frames
+    inflow = window.inflow
+    missing = [b for b in setup.missing_inflow if b <= args.start + args.frames]
+    observe = image_observer(cameras, full.appearance, render, to_world)
     flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device,
                       volumes_from_state=args.forcing == 'gt')
     kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator,
-              forcing={t: rho for t, (_, rho) in gt.items()} if args.forcing == 'gt' else None)
+              forcing={t: rho for t, (_, rho) in gt.items()} if args.forcing == 'gt' else None,
+              max_cfl=args.max_cfl, max_substeps=args.max_substeps)
 
     print(f'window frames {args.start}->{args.start + args.frames}: {window.initial.n} initial particles, '
           f'{len(inflow)} inflow groups ({window.appearance.n} total), '
-          f'{sum(map(len, cameras.values()))} camera images; missing inflow births: {missing or "none"}')
+          f'{sum(len(cameras[t]) for t in window.observed_frames)} camera images; '
+          f'missing inflow births: {missing or "none"}'
+          + (f'; then {args.predict} predicted frames (missing births {setup.missing_inflow[len(missing):] or "none"})'
+             if args.predict else ''))
     report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'split': args.split,
               'grid': shape, 'boundary': args.boundary, 'dt': dt, 'substeps': args.substeps,
+              'max_cfl': args.max_cfl, 'max_substeps': args.max_substeps, 'predict': args.predict,
               'rho_scale': args.rho_scale, 'beta_init': args.beta, 'lr': args.lr, 'epochs': args.epochs,
               'initial_particles': window.initial.n, 'inflow_births': sorted(inflow),
               'missing_inflow_births': missing, 'init_circulation': args.init_circulation,
@@ -517,25 +616,58 @@ def main():
     if args.scan:
         lo, hi, count = args.scan
         betas = [lo + (hi - lo) * i / max(int(count) - 1, 1) for i in range(int(count))]
-        report['scan'] = scan_beta(flow, window, dt, observe, betas, **kw)
-        best = min(report['scan'], key=lambda r: r['loss'])
-        print('scan: ' + '  '.join(f"{r['beta']:.4f}:{r['loss']:.5f}" for r in report['scan']))
-        print(f"scan minimum at beta {best['beta']:.4f} (loss {best['loss']:.6f})")
+        report['scan'] = scan_beta(flow, window, dt, observe, betas, log=print, **kw)
+        finite = [r for r in report['scan'] if r['loss'] is not None]
+        if finite:
+            best = min(finite, key=lambda r: r['loss'])
+            edge = ' (at the edge of the scan)' if best['beta'] in (betas[0], betas[-1]) else ''
+            print(f"scan minimum at beta {best['beta']:.4f} (loss {best['loss']:.6f}){edge}; "
+                  f"{len(report['scan']) - len(finite)} diverged")
+        else:
+            print('scan: every beta diverged')
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_beta(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, log=print, **kw)
     report.update(history=history, final=final, peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 2 ** 30)
 
-    # Velocity grids and first/last renders at the fitted beta, for evaluation and a visual check.
+    # Roll out the fitted and predicted frames at the fitted beta: velocity grids for evaluation,
+    # image scores (fitted split and, with --predict, the other split) and a few renders.
+    rollout_kw = {k: v for k, v in kw.items() if k != 'checkpoint'}
     with torch.no_grad():
-        _, _, states = window_loss(flow, window, dt, observe, backward=False, keep_states=True,
-                                   substeps=args.substeps, integrator=args.integrator, forcing=kw['forcing'])
-        grids = {t: flow.fields(s)['v'].cpu() for t, s in zip(window.observed_frames, states)}
-        torch.save({'grid_shape': shape, 'h': grid.h, 'origin': origin, 'velocity': grids},
-                   args.out / 'velocity_grids.pt')
-        for t, s in ((window.start + 1, states[0]), (window.start + args.frames, states[-1])):
-            cam = cameras[t][0]
-            save_rgb(render(cam, window.appearance.view(to_world(s.x))), args.out / f'rendered_{t:03d}.png')
+        try:
+            _, records, states = window_loss(flow, full, dt, observe, backward=False, keep_states=True,
+                                             **rollout_kw)
+        except RuntimeError as exc:
+            if not args.predict:
+                raise
+            print(f'prediction rollout failed: {exc}; scoring the fitted window only')
+            report['prediction_error'] = str(exc)
+            _, records, states = window_loss(flow, window, dt, observe, backward=False, keep_states=True,
+                                             **rollout_kw)
+        frames = list(range(full.start + 1, full.start + 1 + len(states)))
+        report['rollout'] = records
+        grids = {t: flow.fields(s)['v'].cpu() for t, s in zip(frames, states)}
+        torch.save({'grid_shape': shape, 'h': grid.h, 'origin': origin, 'velocity': grids,
+                    'fit_frames': args.frames}, args.out / 'velocity_grids.pt')
+        fit_end = args.start + args.frames
+        shown = [full.start + 1, fit_end] + ([frames[-1]] if frames[-1] > fit_end else [])
+        for t in shown:
+            s, cam = states[t - full.start - 1], cameras[t][0]
+            save_rgb(render(cam, full.appearance.view(to_world(s.x))), args.out / f'rendered_{t:03d}.png')
             save_rgb(cam.original_image[:3], args.out / f'observed_{t:03d}.png')
+        if args.predict:
+            other = 'test' if args.split == 'train' else 'train'
+            splits = {args.split: cameras, other: setup.load_cameras(frames, other, args.max_cameras)}
+            rolled = {t: s.x for t, s in zip(frames, states)}
+            frozen = frozen_positions(full, args.frames, states[args.frames - 1].x)
+            report['prediction'] = {split: {
+                'rollout': image_scores(rolled, cams, full.appearance, render, to_world),
+                'frozen': image_scores(frozen, cams, full.appearance, render, to_world),
+            } for split, cams in splits.items()}
+            for split, sc in report['prediction'].items():
+                pred = [t for t in frames if t > fit_end]
+                mean = lambda d, key: sum(d[t][key] for t in pred if t in d) / max(sum(t in d for t in pred), 1)
+                print(f"{split} views, predicted frames {pred[0] if pred else '-'}-{pred[-1] if pred else '-'}: "
+                      f"rollout PSNR {mean(sc['rollout'], 'psnr'):.2f} dB vs frozen {mean(sc['frozen'], 'psnr'):.2f} dB")
     (args.out / 'fit.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     print(f"beta {args.beta:.6f} -> {final['beta']:.6f}, loss {history[0]['loss']:.6f} -> {final['loss']:.6f}"
           if history else f"loss {final['loss']:.6f}")
