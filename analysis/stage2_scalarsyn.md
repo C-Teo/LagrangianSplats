@@ -12,7 +12,7 @@ python -m analysis.stage2_poisson_roundtrip --frame 8
 
 The command detects the component order and grid layout, centers staggered
 velocities, downsamples, computes the curl, and runs the padded Poisson solve.
-It writes `ref/results/stage2_poisson_roundtrip.json` and
+It writes `results/stage2_poisson_roundtrip.json` and
 `stage2_poisson_roundtrip_slice.png` alongside it. The JSON gives interior
 velocity errors with and without each field's mean and reports spectral
 divergence. The vertical velocity slice shows the original fields, including
@@ -27,17 +27,17 @@ and the `window_*_*/inflow_gaussians_epoch_*.pth` checkpoints. Use a baseline ru
 whose saved inflow covers both the validation and scan intervals.
 
 ```sh
-uv run --no-sync python -m analysis.stage1_gt_fit --out ref/results/stage1_gt_fit.json
+uv run --no-sync python -m analysis.stage1_gt_fit --out results/stage1_gt_fit.json
 
 uv run --no-sync python -m analysis.stage2_scalarsyn \
   --baseline log/YOUR_SCALARSYN_RUN \
-  --stage1-fit ref/results/stage1_gt_fit.json \
+  --stage1-fit results/stage1_gt_fit.json \
   --frame 8 --steps 10
 ```
 
 Use `--data-dir` if the scene metadata moved. For a quick run on an available
 checkpoint, use `--steps 1 --scan-steps 0`. The full run writes
-`ref/results/stage2_scalarsyn.json` and, when the scan runs, a
+`results/stage2_scalarsyn.json` and, when the scan runs, a
 `stage2_scalarsyn_beta_scan.png` alongside it.
 
 1. **Poisson round trip.** Resolve the ground-truth velocity layout, center its
@@ -115,7 +115,7 @@ transparency, choose the background that was used for rendering.
 ```sh
 python -m analysis.compare_camera_frames \
   --observed observed.png --rendered predicted.png \
-  --out ref/results/camera_comparison.png
+  --out results/camera_comparison.png
 ```
 
 This uses Pillow, NumPy, and Matplotlib. It prints the mean absolute RGB
@@ -147,7 +147,7 @@ every iteration starts from the same anchor. By default the grid and
 physical units match the ScalarSyn forward validator. Set `--rho-scale`
 if using a different density calibration.
 
-The output directory defaults to `ref/results/stage2_camera_fit/`. It
+The output directory defaults to `results/stage2_camera_fit/`. It
 contains `fit.json` with the image L1, buoyancy gradient, and coefficient
 at each iteration, plus `rendered.png` and `observed.png`. The final render
 uses the coefficient after the last update. A `zero_gradient` status means
@@ -161,7 +161,7 @@ Run preflight with the ScalarSyn camera archive extracted under
 ```sh
 python -m analysis.train_stage2_video --preflight \
   --data-dir data/smoke/scalarsyn --frame 8 --camera-index 0 \
-  --out ref/results/stage2_preflight_frame08
+  --out results/stage2_preflight_frame08
 ```
 
 Preflight uses the same target-camera selection as the CUDA trainer. It checks

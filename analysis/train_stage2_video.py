@@ -234,7 +234,7 @@ def main():
     parser.add_argument('--boundary', choices=BOUNDARIES, default='free')
     parser.add_argument('--circulation', type=Path,
                         help='Optional NumPy [N,3] initial circulation in anchor Gaussian order')
-    parser.add_argument('--out', type=Path, default=Path('ref/results/stage2_camera_fit'))
+    parser.add_argument('--out', type=Path, default=Path('results/stage2_camera_fit'))
     args = parser.parse_args()
     if min(args.frame, args.camera_index) < 0 or min(args.iters, args.grid_scale) < 1:
         parser.error('Frame and camera index must be nonnegative and iterations and grid scale positive')

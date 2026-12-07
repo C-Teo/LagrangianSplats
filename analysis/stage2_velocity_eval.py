@@ -23,8 +23,8 @@ components and the mean per-point cosine (points with both norms > 1e-10); relat
 Absolute values are not comparable with metrics.txt (different grid, centred GT, fewer frames),
 but rows here are comparable with each other.
 
-    uv run --no-sync python -m analysis.stage2_velocity_eval ref/results/stage2_oracle_c1 ...
-Writes ref/results/stage2_velocity_eval.json and .md.
+    uv run --no-sync python -m analysis.stage2_velocity_eval results/stage2_oracle_c1 ...
+Writes results/stage2_velocity_eval.json and .md.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('fits', type=Path, nargs='+', help='Stage 2 output dirs with fit.json and velocity_grids.pt')
     p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
-    p.add_argument('--out', type=Path, default=Path('ref/results/stage2_velocity_eval.json'))
+    p.add_argument('--out', type=Path, default=Path('results/stage2_velocity_eval.json'))
     args = p.parse_args()
 
     from velocity_common.dfrbf import TiDFRBF

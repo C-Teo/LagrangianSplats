@@ -21,7 +21,7 @@ these units beta needs no conversion for the training loss, and nu_train = nu / 
 
 Run from the repo root:
     uv run --no-sync python -m analysis.stage1_gt_fit
-Writes ref/results/stage1_gt_fit.json and ref/results/stage1_gt_fit.png.
+Writes results/stage1_gt_fit.json and results/stage1_gt_fit.png.
 """
 
 from utils.security import harden_runtime
@@ -353,7 +353,7 @@ def main():
     p.add_argument('--mask_rel', type=float, default=0.01, help='analysis mask: rho > mask_rel * max(rho)')
     p.add_argument('--inflow_y_frac', type=float, default=0.15, help='exclude y below this fraction (source)')
     p.add_argument('--border', type=int, default=2)
-    p.add_argument('--out', default='ref/results/stage1_gt_fit.json')
+    p.add_argument('--out', default='results/stage1_gt_fit.json')
     args = p.parse_args()
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'

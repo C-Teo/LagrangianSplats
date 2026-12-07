@@ -208,7 +208,7 @@ def main():
     p.add_argument('--nu', type=float, help='Override Stage 1 viscosity in GT units')
     p.add_argument('--stretching', choices=('transpose', 'corrected'), default='transpose')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
-    p.add_argument('--out', type=Path, default=Path('ref/results/stage2_scalarsyn.json'))
+    p.add_argument('--out', type=Path, default=Path('results/stage2_scalarsyn.json'))
     args = p.parse_args()
     if min(args.frame, args.scan_start, args.scan_steps) < 0 or min(args.steps, args.grid_scale) < 1:
         p.error('Frame indices and scan steps must be nonnegative, and steps and grid scale positive')

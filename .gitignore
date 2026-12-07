@@ -42,5 +42,8 @@ credentials*.json
 .idea/
 .DS_Store
 
-# Local planning notes, proposal and results
+# Local planning notes and proposal
 ref/
+
+# Experiment results (metrics, renders, logs)
+results/

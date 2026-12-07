@@ -7,12 +7,12 @@ Reads every finished run under log/stage1/<mode>_lam<lambda>/seed<k>_<timestamp>
   momentum_prior.json                          learned beta/nu per window (boussinesq)
 
 Note: velocity metrics compare against the staggered GT without re-centring (half-cell
-offset, see ref/results/stage1_decision_memo.md). The bias is the same for every run, so
+offset, see results/stage1_decision_memo.md). The bias is the same for every run, so
 comparisons between modes are fair; absolute values are slightly pessimistic.
 
 Run from the repo root:
     uv run --no-sync python -m analysis.stage1_sweep_report
-Writes ref/results/stage1_sweep.json and ref/results/stage1_sweep.md.
+Writes results/stage1_sweep.json and results/stage1_sweep.md.
 """
 
 import json
@@ -91,8 +91,8 @@ def main():
 
     out = {'runs': rows, 'table': table,
            'incomplete_runs': [r['run'] for r in rows if not r['complete']]}
-    Path('ref/results').mkdir(parents=True, exist_ok=True)
-    Path('ref/results/stage1_sweep.json').write_text(json.dumps(out, indent=2))
+    Path('results').mkdir(parents=True, exist_ok=True)
+    Path('results/stage1_sweep.json').write_text(json.dumps(out, indent=2))
 
     fmt = lambda v, d=4: '–' if v is None else f'{v:.{d}f}'
     lines = ['# Stage 1 sweep (ScalarSyn)', '',
@@ -126,7 +126,7 @@ def main():
                   'Compare differences with the seed spread (± sd) where a row has more than one seed.', ''] + deltas
     if out['incomplete_runs']:
         lines += ['', '## Incomplete runs', ''] + [f'- {r}' for r in out['incomplete_runs']]
-    Path('ref/results/stage1_sweep.md').write_text('\n'.join(lines) + '\n')
+    Path('results/stage1_sweep.md').write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
 
 

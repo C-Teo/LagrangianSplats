@@ -2,7 +2,7 @@
 
 Reads the JSON written by
     uv run --no-sync python -m analysis.synth_plume --checkpoint --modes lattice smoke seeded \
-        --boundaries periodic --scan 0.5 0.6 ... 2 --out ref/results/figures/fig_data.json
+        --boundaries periodic --scan 0.5 0.6 ... 2 --out results/figures/fig_data.json
 and writes PNGs next to it:
     beta_fit.png      recovered beta over the fit iterations, per vortex scheme
     loss_vs_beta.png  rollout loss vs beta / beta_true (where the minimum sits)
@@ -182,7 +182,7 @@ def fig_velocity(data, out, device):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--data', default='ref/results/figures/fig_data.json')
+    ap.add_argument('--data', default='results/figures/fig_data.json')
     ap.add_argument('--no-velocity', action='store_true')
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     args = ap.parse_args(argv)

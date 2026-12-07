@@ -16,7 +16,7 @@ with weights |b_i|; the L2 optimum is (b . r) / (b . b).
 
 Run from the repo root (needs the GPU: the velocity models are Taichi kernels):
     uv run --no-sync python -m analysis.stage1_beta_diagnostic --run log/stage1/<mode>_lam<l>/seed<k>_<time>
-Writes ref/results/stage1_beta_diagnostic.json and .png.
+Writes results/stage1_beta_diagnostic.json and .png.
 """
 
 from utils.security import harden_runtime
@@ -74,7 +74,7 @@ def main():
     p.add_argument('--gt_dir', default='gt/scalarsyn')
     p.add_argument('--window', type=int, default=10)
     p.add_argument('--gt_blur', type=float, nargs='+', default=[0.0, 1.0], help='blur(s) for check A')
-    p.add_argument('--out', default='ref/results/stage1_beta_diagnostic.json')
+    p.add_argument('--out', default='results/stage1_beta_diagnostic.json')
     args = p.parse_args()
     device = 'cuda'
     run = Path(args.run)

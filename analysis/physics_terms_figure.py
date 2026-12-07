@@ -1,8 +1,8 @@
 """Slide figure: how much of the motion the original model misses is explained by adding
 buoyancy and viscosity. Reads the saved fits (no simulation):
-    ref/results/pilot2d_vortex.json   2D test plume (midpoint least squares)
-    ref/results/stage1_gt_fit.json    ScalarSyn ground truth, full resolution
-Writes ref/results/figures/physics_terms.png.
+    results/pilot2d_vortex.json   2D test plume (midpoint least squares)
+    results/stage1_gt_fit.json    ScalarSyn ground truth, full resolution
+Writes results/figures/physics_terms.png.
 
 Run: uv run --no-sync python -m analysis.physics_terms_figure
 """
@@ -22,7 +22,7 @@ ONE, BOTH = '#a9c9f0', '#257de0'          # single term light, both terms full b
 
 
 def main():
-    res = Path('ref/results')
+    res = Path('results')
     pilot = json.loads((res / 'pilot2d_vortex.json').read_text())['midpoint_lstsq']
     gt = next(c for c in json.loads((res / 'stage1_gt_fit.json').read_text())['configs']
               if c['config'] == 'full_res')['fit_semi_lagrangian_fixed']

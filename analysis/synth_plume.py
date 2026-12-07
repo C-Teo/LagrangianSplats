@@ -25,7 +25,7 @@ Run from the repo root (GPU recommended; ~13 min for the defaults with --checkpo
 laptop GPU; without --checkpoint the free-boundary fits may not fit in 8 GB):
     uv run --no-sync python -m analysis.synth_plume --checkpoint
     uv run --no-sync python -m analysis.synth_plume --modes smoke --sigma0 1 --boundaries periodic   # old scheme
-Writes ref/results/synth_plume.json.
+Writes results/synth_plume.json.
 """
 
 from utils.security import harden_runtime
@@ -310,7 +310,7 @@ def main(argv=None):
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     ap.add_argument('--float64', action='store_true')
-    ap.add_argument('--out', default='ref/results/synth_plume.json')
+    ap.add_argument('--out', default='results/synth_plume.json')
     args = ap.parse_args(argv)
 
     dtype = torch.float64 if args.float64 else torch.float32

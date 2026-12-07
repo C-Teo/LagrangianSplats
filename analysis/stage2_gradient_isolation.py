@@ -17,7 +17,7 @@ analytic gradient does not see.
 
     uv run --no-sync python -m analysis.stage2_gradient_isolation \\
         --baseline log/stage1/orig_lam0.1/seed0_... --data-dir data/smoke/scalarsyn
-Writes ref/results/stage2_gradient_isolation.json.
+Writes results/stage2_gradient_isolation.json.
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def main():
     p.add_argument('--substeps', type=int, default=4)
     p.add_argument('--beta', type=float, default=0.009)
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--out', type=Path, default=Path('ref/results/stage2_gradient_isolation.json'))
+    p.add_argument('--out', type=Path, default=Path('results/stage2_gradient_isolation.json'))
     args = p.parse_args()
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')

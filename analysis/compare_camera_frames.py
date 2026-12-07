@@ -55,7 +55,7 @@ def main():
     parser.add_argument('--rendered', type=Path, required=True)
     parser.add_argument('--background', choices=('black', 'white'), default='black',
                         help='Background for transparent pixels, matching the training run')
-    parser.add_argument('--out', type=Path, default=Path('ref/results/camera_comparison.png'))
+    parser.add_argument('--out', type=Path, default=Path('results/camera_comparison.png'))
     args = parser.parse_args()
 
     background = float(args.background == 'white')

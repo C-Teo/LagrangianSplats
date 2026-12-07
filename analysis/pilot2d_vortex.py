@@ -14,7 +14,7 @@ Port of ref/buoyancy_residual_toy.py:
 
 Run from the repo root:
     uv run --no-sync python -m analysis.pilot2d_vortex
-Writes ref/results/pilot2d_vortex.json.
+Writes results/pilot2d_vortex.json.
 """
 
 from utils.security import harden_runtime
@@ -202,7 +202,7 @@ def main():
     p.add_argument('--iters', type=int, default=600)
     p.add_argument('--lr', type=float, default=0.05)
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--out', default='ref/results/pilot2d_vortex.json')
+    p.add_argument('--out', default='results/pilot2d_vortex.json')
     args = p.parse_args()
 
     t0 = time.time()

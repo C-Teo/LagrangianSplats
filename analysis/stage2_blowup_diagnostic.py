@@ -10,7 +10,7 @@ density floor or outside the grid.
 
     uv run --no-sync python -m analysis.stage2_blowup_diagnostic --baseline log/stage1/... \\
         --frames 20 --beta 0.008 --init-circulation gt
-Writes ref/results/stage2_blowup_diagnostic[_<tag>].json.
+Writes results/stage2_blowup_diagnostic[_<tag>].json.
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ def main():
                   f"stretch {top['stretch']:.3g} inside {top['inside']} y {top['x'][1]:.1f}; "
                   f"top50 at floor {r['top50_at_floor']}, outside {r['top50_outside']}, groups {r['top50_groups']}")
         report['frames'] = frames
-    out = Path('ref/results') / f"stage2_blowup_diagnostic{'_' + args.tag if args.tag else ''}.json"
+    out = Path('results') / f"stage2_blowup_diagnostic{'_' + args.tag if args.tag else ''}.json"
     out.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     print(f'Wrote {out}')
 

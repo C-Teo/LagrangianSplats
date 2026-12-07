@@ -83,7 +83,7 @@ def main():
         'grid': list(grid_shape), 'blur_cells': args.blur,
     }
     print(json.dumps(result, indent=2))
-    out = Path('ref/results/rho_scale_calibration.json')
+    out = Path('results/rho_scale_calibration.json')
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(result, indent=2))
 

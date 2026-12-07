@@ -66,7 +66,7 @@ def main():
     parser.add_argument('--border', type=int, default=2,
                         help='Number of cells omitted from each face when scoring')
     parser.add_argument('--boundary', choices=BOUNDARIES, default='free')
-    parser.add_argument('--out', type=Path, default=Path('ref/results/stage2_poisson_roundtrip.json'))
+    parser.add_argument('--out', type=Path, default=Path('results/stage2_poisson_roundtrip.json'))
     args = parser.parse_args()
 
     if args.frame < 0 or args.grid_scale < 1 or args.border < 0:

@@ -8,7 +8,7 @@ The relevant calibration is therefore the gradient one: the least-squares s with
 s * grad(rho_splat) ~ grad(rho_gt); the value-based fit is reported alongside.
 
     uv run --no-sync python -m analysis.stage2_rho_scale --baseline log/... --data-dir data/smoke/scalarsyn
-Writes ref/results/stage2_rho_scale.json.
+Writes results/stage2_rho_scale.json.
 """
 
 import math
@@ -45,7 +45,7 @@ def main():
     p.add_argument('--frames', type=int, nargs='+', default=[0])
     p.add_argument('--grid-scale', type=int, default=2)
     p.add_argument('--current', type=float, default=1.3e7, help='rho_scale the trainer uses now')
-    p.add_argument('--out', type=Path, default=Path('ref/results/stage2_rho_scale.json'))
+    p.add_argument('--out', type=Path, default=Path('results/stage2_rho_scale.json'))
     args = p.parse_args()
 
     report = {'baseline': str(args.baseline), 'current_rho_scale': args.current, 'frames': {}}

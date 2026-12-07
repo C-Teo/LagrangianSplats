@@ -621,7 +621,7 @@ def main():
     p.add_argument('--fd-eps', type=float, default=1e-2)
     p.add_argument('--scan', type=float, nargs=3, metavar=('LO', 'HI', 'N'),
                    help='Also evaluate the loss at N evenly spaced beta values in [LO, HI] (forward only)')
-    p.add_argument('--out', type=Path, default=Path('ref/results/stage2_train_vortex'))
+    p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
         p.error('frames, substeps and grid scale must be positive; start, epochs and predict nonnegative')
