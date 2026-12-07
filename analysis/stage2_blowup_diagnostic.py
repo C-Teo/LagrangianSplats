@@ -103,6 +103,10 @@ def main():
     p.add_argument('--substeps', type=int, default=6)
     p.add_argument('--max-cfl', type=float, default=0.5)
     p.add_argument('--max-substeps', type=int, default=64)
+    p.add_argument('--volume-max', type=float)
+    p.add_argument('--torque-inside-only', action='store_true')
+    p.add_argument('--stretch-rate-max', type=float)
+    p.add_argument('--gamma-clip', type=float)
     p.add_argument('--tag', default='')
     args = p.parse_args()
     if not torch.cuda.is_available():
@@ -115,12 +119,16 @@ def main():
     if args.init_circulation == 'gt':
         gt = gt_frames(args.gt_dir, [args.start], setup.lengths, 2, setup.device)
         window = with_initial_circulation(window, gt_circulation(window.initial.x, gt[args.start][0], grid))
-    flow = VortexFlow(grid, 'free', beta_init=args.beta, fit_beta=False, device=setup.device)
+    flow = VortexFlow(grid, 'free', beta_init=args.beta, fit_beta=False, device=setup.device,
+                      volume_max=args.volume_max, torque_inside_only=args.torque_inside_only,
+                      stretch_rate_max=args.stretch_rate_max, gamma_clip=args.gamma_clip)
     labels = group_labels(window)
 
     report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'beta': args.beta,
               'init_circulation': args.init_circulation, 'rho_floor': flow.rho_floor,
-              'volume_max': flow.volume_max, 'gamma_clip': flow.gamma_clip, 'quantiles': list(QUANTILES)}
+              'volume_max': flow.volume_max, 'gamma_clip': flow.gamma_clip,
+              'torque_inside_only': flow.torque_inside_only, 'stretch_rate_max': flow.stretch_rate_max,
+              'quantiles': list(QUANTILES)}
     with torch.no_grad():
         report['initial'] = frame_report(flow, window.initial, labels)
         blank = lambda frame, centres, need_grad: (0.0, None)

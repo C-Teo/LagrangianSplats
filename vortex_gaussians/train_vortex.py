@@ -546,6 +546,10 @@ def main():
     p.add_argument('--substeps', type=int, default=1, help='Minimum substeps per frame')
     p.add_argument('--max-cfl', type=float, help='Add substeps so each keeps CFL below this (adaptive)')
     p.add_argument('--max-substeps', type=int, default=64)
+    p.add_argument('--volume-max', type=float, help='Cap particle volume mass/rho (cell volume h^3 = 8 at grid scale 2)')
+    p.add_argument('--torque-inside-only', action='store_true', help='No baroclinic torque outside the grid')
+    p.add_argument('--stretch-rate-max', type=float, help='Cap stretching at this rate x |Gamma| (GT max ~1.0)')
+    p.add_argument('--gamma-clip', type=float, help='Cap |Gamma| per particle')
     p.add_argument('--predict', type=int, default=0,
                    help='After fitting, roll out this many further frames and score them (train and test views)')
     p.add_argument('--integrator', choices=('midpoint', 'euler'), default='midpoint')
@@ -566,6 +570,10 @@ def main():
         p.error('frames, substeps and grid scale must be positive; start, epochs and predict nonnegative')
     if args.max_cfl is not None and not (math.isfinite(args.max_cfl) and args.max_cfl > 0):
         p.error('--max-cfl must be positive')
+    for name in ('volume_max', 'stretch_rate_max', 'gamma_clip'):
+        value = getattr(args, name)
+        if value is not None and not (math.isfinite(value) and value > 0):
+            p.error(f'--{name.replace("_", "-")} must be positive')
     if args.max_substeps < args.substeps:
         p.error('--max-substeps must be at least --substeps')
     if not all(map(math.isfinite, (args.lr, args.beta, args.rho_scale))) or min(args.lr, args.rho_scale) <= 0:
@@ -591,7 +599,9 @@ def main():
     missing = [b for b in setup.missing_inflow if b <= args.start + args.frames]
     observe = image_observer(cameras, full.appearance, render, to_world)
     flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device,
-                      volumes_from_state=args.forcing == 'gt')
+                      volumes_from_state=args.forcing == 'gt', volume_max=args.volume_max,
+                      torque_inside_only=args.torque_inside_only, stretch_rate_max=args.stretch_rate_max,
+                      gamma_clip=args.gamma_clip)
     kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator,
               forcing={t: rho for t, (_, rho) in gt.items()} if args.forcing == 'gt' else None,
               max_cfl=args.max_cfl, max_substeps=args.max_substeps)
@@ -604,6 +614,8 @@ def main():
              if args.predict else ''))
     report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'split': args.split,
               'grid': shape, 'boundary': args.boundary, 'dt': dt, 'substeps': args.substeps,
+              'volume_max': args.volume_max, 'torque_inside_only': args.torque_inside_only,
+              'stretch_rate_max': args.stretch_rate_max, 'gamma_clip': args.gamma_clip,
               'max_cfl': args.max_cfl, 'max_substeps': args.max_substeps, 'predict': args.predict,
               'rho_scale': args.rho_scale, 'beta_init': args.beta, 'lr': args.lr, 'epochs': args.epochs,
               'initial_particles': window.initial.n, 'inflow_births': sorted(inflow),
