@@ -29,3 +29,17 @@ def test_node_points_are_pooled_cell_centres():
     pts = node_points((2, 3, 1), 2.0).view(2, 3, 1, 3)
     assert pts[0, 0, 0].tolist() == [1.0, 1.0, 1.0]
     assert pts[1, 2, 0].tolist() == [3.0, 5.0, 1.0]
+
+
+def test_density_weighted_metrics():
+    truth = torch.zeros(2, 1, 1, 3)
+    truth[..., 0] = 1.0
+    est = truth.clone()
+    est[1, 0, 0] = torch.tensor([0.0, 1.0, 0.0])        # wrong direction in cell 1 only
+    mask = torch.ones(2, 1, 1, dtype=torch.bool)
+    w = torch.tensor([3.0, 1.0]).view(2, 1, 1)
+    m = masked_metrics(est, truth, mask, weight=w)
+    assert abs(m['cosine'] - 0.5) < 1e-12                # unweighted: (1 + 0) / 2
+    assert abs(m['cosine_w'] - 0.75) < 1e-12             # weighted: (3 * 1 + 1 * 0) / 4
+    assert abs(m['mse_w'] - (1 * (2 / 3)) / 4) < 1e-12   # cell 1 error |(-1, 1, 0)|^2 / 3 per component
+    assert 'mse_w' not in masked_metrics(est, truth, mask)

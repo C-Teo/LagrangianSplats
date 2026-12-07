@@ -32,14 +32,27 @@ from __future__ import annotations
 import torch
 
 
-def masked_metrics(estimate, truth, mask):
-    """MSE, mean per-point cosine and relative L2 of [X,Y,Z,3] fields on a boolean [X,Y,Z] mask."""
+def masked_metrics(estimate, truth, mask, weight=None):
+    """MSE, mean per-point cosine and relative L2 of [X,Y,Z,3] fields on a boolean [X,Y,Z] mask.
+
+    weight: optional nonnegative [X,Y,Z] field (e.g. the GT density); adds 'mse_w' and
+    'cosine_w', the same averages weighted per cell, which emphasise where the smoke is dense
+    (and visible to the cameras) over faint edge cells."""
     a, b = estimate[mask].double(), truth[mask].double()
     na, nb = a.norm(dim=-1), b.norm(dim=-1)
     valid = (na > 1e-10) & (nb > 1e-10)
-    cosine = float(((a * b).sum(-1)[valid] / (na * nb)[valid]).mean()) if valid.any() else None
-    return {'mse': float((a - b).square().mean()), 'cosine': cosine,
-            'relative_l2': float((a - b).norm() / b.norm().clamp_min(1e-12)), 'cells': int(mask.sum())}
+    cos = (a * b).sum(-1)[valid] / (na * nb)[valid]
+    cosine = float(cos.mean()) if valid.any() else None
+    out = {'mse': float((a - b).square().mean()), 'cosine': cosine,
+           'relative_l2': float((a - b).norm() / b.norm().clamp_min(1e-12)), 'cells': int(mask.sum())}
+    if weight is not None:
+        w = weight[mask].double().clamp_min(0)
+        if w.sum() <= 0:
+            raise ValueError('Weights vanish on the mask')
+        out['mse_w'] = float((w * (a - b).square().mean(-1)).sum() / w.sum())
+        wv = w[valid]
+        out['cosine_w'] = float((wv * cos).sum() / wv.sum()) if valid.any() and wv.sum() > 0 else None
+    return out
 
 
 def node_points(shape, h):
@@ -49,7 +62,7 @@ def node_points(shape, h):
 
 
 def summarise(rows):
-    keys = ('mse', 'cosine', 'relative_l2')
+    keys = [k for k in ('mse', 'cosine', 'relative_l2', 'mse_w', 'cosine_w') if k in rows[0]]
     mean = lambda vals: sum(vals) / len(vals) if vals else None
     return {k: mean([r[k] for r in rows if r[k] is not None]) for k in keys}
 
@@ -112,15 +125,15 @@ def main():
             if row['predicted']:
                 candidates.append(('stage1_hold', stage1(baseline, fit_end, shape, h)))
             for name, est in candidates:
-                row[name] = masked_metrics(est, v_gt, mask)
+                row[name] = masked_metrics(est, v_gt, mask, weight=rho)
             per_frame.append(row)
             print(f"{fit.name} frame {frame}: " + '  '.join(
                 f"{n} mse {row[n]['mse']:.4f} cos {row[n]['cosine'] or 0:.3f}" for n in ('stage2', 'stage1', 'persistence')))
         initial_frame = None
         if 'initial_velocity' in saved:          # the rollout's start-frame flow (learned with item D)
             v_gt0, rho0 = gt(start, lengths, scale)
-            initial_frame = {'stage2': masked_metrics(saved['initial_velocity'].float(), v_gt0, rho0 > 0),
-                             'stage1': masked_metrics(stage1(baseline, start, shape, h), v_gt0, rho0 > 0)}
+            initial_frame = {'stage2': masked_metrics(saved['initial_velocity'].float(), v_gt0, rho0 > 0, rho0),
+                             'stage1': masked_metrics(stage1(baseline, start, shape, h), v_gt0, rho0 > 0, rho0)}
         entry = {
             'fit': str(fit), 'baseline': baseline, 'start': start, 'frames': len(per_frame),
             'init_circulation': info.get('init_circulation') or 'zero', 'forcing': info.get('forcing') or 'splat',
@@ -161,6 +174,16 @@ def main():
             lines.append(f"| {Path(e['fit']).name} | {'yes' if e['learn_initial'] else 'no'} | "
                          f"{fmt(i['stage2']['mse'])} | {fmt(i['stage1']['mse'])} | "
                          f"{fmt(i['stage2']['cosine'], 3)} | {fmt(i['stage1']['cosine'], 3)} |")
+    lines += ['', '## Density-weighted (each cell weighted by its GT density)', '',
+              'Fitted and predicted frames: MSE / cosine. "start" is the start-frame flow.', '',
+              '| fit | S2 fitted | S1 fitted | S2 predicted | S1 hold predicted | S1 predicted | S2 start | S1 start |',
+              '|' + '---|' * 8]
+    pair = lambda m: '–' if m is None else f"{fmt(m.get('mse_w'))} / {fmt(m.get('cosine_w'), 3)}"
+    for e in results:
+        mp, st = e['mean_predicted'] or {}, e['initial_frame'] or {}
+        lines.append(f"| {Path(e['fit']).name} | {pair(e['mean']['stage2'])} | {pair(e['mean']['stage1'])} | "
+                     f"{pair(mp.get('stage2'))} | {pair(mp.get('stage1_hold'))} | {pair(mp.get('stage1'))} | "
+                     f"{pair(st.get('stage2'))} | {pair(st.get('stage1'))} |")
     predicted = [e for e in results if e['mean_predicted']]
     if predicted:
         lines += ['', '## Predicted frames (not seen by the Stage 2 fit)', '',
