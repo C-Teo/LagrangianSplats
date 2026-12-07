@@ -9,14 +9,15 @@ Run: uv run --no-sync python -m pytest tests/test_train_vortex.py
 All on CPU in float64.
 """
 
+import math
 import unittest
 from types import SimpleNamespace
 
 import torch
 
 from vortex_gaussians import Grid, VortexFlow
-from vortex_gaussians.train_vortex import (Appearance, Window, finite_difference_check, fit_beta, frozen_positions,
-                                           image_observer, image_scores, particles_from_raw, scan_beta,
+from vortex_gaussians.train_vortex import (Appearance, Window, check_beta_options, finite_difference_check, fit_beta,
+                                           fit_window, frozen_positions, image_observer, image_scores, particles_from_raw, scan_beta,
                                            window_loss)
 
 D = torch.float64
@@ -375,3 +376,51 @@ class TestOracles(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestBetaPriorAndRange(unittest.TestCase):
+    """Item 7: choosing beta without GT, through a Gaussian prior or a hard range."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture()
+
+    def fit(self, **kw):
+        fx = self.fx
+        flow = fx.flow(2 * TRUE_BETA)
+        return fit_window(flow, fx.window, DT, fx.observe, epochs=60, lr=0.5, **kw)
+
+    def test_prior_gradient_is_logged_separately(self):
+        mean, scale, weight = 3 * TRUE_BETA, 0.01, 0.05
+        history, _ = self.fit(beta_prior=(mean, scale), beta_prior_weight=weight)
+        first = history[0]
+        beta = 2 * TRUE_BETA
+        self.assertAlmostEqual(first['beta_penalty'], weight * ((beta - mean) / scale) ** 2, places=10)
+        expected = 2 * weight * (beta - mean) / scale ** 2 * VortexFlow.BETA_SCALE   # d/d raw_beta
+        self.assertAlmostEqual(first['prior_beta_gradient'], expected, delta=1e-9 * max(1, abs(expected)))
+
+    def test_weak_prior_keeps_the_image_fit_strong_prior_wins(self):
+        target = 3 * TRUE_BETA
+        _, weak = self.fit(beta_prior=(target, 1.0), beta_prior_weight=1e-6)
+        _, strong = self.fit(beta_prior=(target, TRUE_BETA / 10), beta_prior_weight=10.0)
+        self.assertLess(abs(weak['beta'] - TRUE_BETA) / TRUE_BETA, 0.10, weak['beta'])
+        self.assertLess(abs(strong['beta'] - target) / target, 0.05, strong['beta'])
+
+    def test_range_projects_beta(self):
+        lo, hi = 1.5 * TRUE_BETA, 3 * TRUE_BETA      # the image optimum (TRUE_BETA) lies below lo
+        history, final = self.fit(beta_range=(lo, hi))
+        self.assertAlmostEqual(final['beta'], lo, places=10)
+        self.assertTrue(all(lo - 1e-12 <= h['beta'] <= hi + 1e-12 for h in history))
+
+    def test_validation(self):
+        for kw in ({'beta_prior': (TRUE_BETA, 0.0), 'beta_prior_weight': 1.0},
+                   {'beta_prior': (TRUE_BETA, 1.0), 'beta_prior_weight': 0.0},
+                   {'beta_prior': (math.nan, 1.0), 'beta_prior_weight': 1.0},
+                   {'beta_range': (0.1, 0.0)},
+                   {'beta_range': (0.0, TRUE_BETA)}):       # initial beta (2x truth) outside
+            with self.assertRaises(ValueError, msg=kw):
+                check_beta_options(2 * TRUE_BETA, **kw)
+        fx = self.fx
+        with self.assertRaises(ValueError):                  # a prior needs a trainable beta
+            fit_window(fx.flow(TRUE_BETA, fit=False), fx.window, DT, fx.observe, epochs=1, lr=0.1,
+                       initial=None, train_beta=False, beta_prior=(TRUE_BETA, 1.0), beta_prior_weight=1.0)

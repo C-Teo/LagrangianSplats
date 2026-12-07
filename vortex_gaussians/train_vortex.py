@@ -326,18 +326,50 @@ def fit_beta(flow, window, dt, observe, *, epochs: int, lr: float, log=None, **k
     return fit_window(flow, window, dt, observe, epochs=epochs, lr=lr, log=log, **kwargs)
 
 
+def beta_prior_penalty(beta: torch.Tensor, prior, weight: float) -> torch.Tensor:
+    """weight * ((beta - mean) / scale)^2 for prior = (mean, scale): a Gaussian prior on beta."""
+    mean, scale = prior
+    return weight * ((beta - mean) / scale) ** 2
+
+
+def check_beta_options(beta_init, beta_prior=None, beta_prior_weight=0.0, beta_range=None):
+    """Raise ValueError for an invalid prior or range, or an initial beta outside the range."""
+    if beta_prior is not None:
+        mean, scale = beta_prior
+        if not (math.isfinite(mean) and math.isfinite(scale) and scale > 0):
+            raise ValueError('The beta prior needs a finite mean and a positive scale')
+        if not (math.isfinite(beta_prior_weight) and beta_prior_weight > 0):
+            raise ValueError('The beta prior weight must be positive')
+    if beta_range is not None:
+        lo, hi = beta_range
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
+            raise ValueError('The beta range needs finite LO < HI')
+        if not lo <= beta_init <= hi:
+            raise ValueError(f'Initial beta {beta_init} is outside the range [{lo}, {hi}]')
+
+
 def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=None, initial_lr: float = 0.01,
-               initial_decay: float = 0.0, train_beta: bool = True, log=None, **kwargs):
+               initial_decay: float = 0.0, train_beta: bool = True, beta_prior=None, beta_prior_weight: float = 0.0,
+               beta_range=None, log=None, **kwargs):
     """Adam on beta and/or the initial flow (item D). Returns (history, final record).
 
     initial: optional InitialFlow; each epoch the window's initial circulation is initial(x_0),
     and its field u is trained with its own learning rate and an L2 penalty
-    initial_decay * mean(u^2) added to the image loss."""
+    initial_decay * mean(u^2) added to the image loss.
+
+    Choosing beta without GT (images barely constrain it):
+      beta_prior = (mean, scale) adds beta_prior_weight * ((beta - mean) / scale)^2 to the loss;
+      beta_range = (lo, hi) projects beta back into [lo, hi] after every step.
+    The logged 'raw_beta_gradient' is the image-loss gradient only; the prior's part is logged
+    separately."""
+    check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range)
     params = []
     if train_beta:
         if not flow.raw_beta.requires_grad:
             raise ValueError('beta must be trainable')
         params.append({'params': [flow.raw_beta], 'lr': lr})
+    elif beta_prior is not None or beta_range is not None:
+        raise ValueError('A beta prior or range needs a trainable beta')
     learn_initial = initial is not None and initial.u.requires_grad
     if learn_initial:
         params.append({'params': [initial.u], 'lr': initial_lr})
@@ -359,6 +391,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
             if grad is None or not torch.isfinite(grad).all():
                 raise RuntimeError(f'Missing or non-finite beta gradient at epoch {epoch}')
             entry['raw_beta_gradient'] = grad.item()
+            if beta_prior is not None:
+                penalty = beta_prior_penalty(flow.beta, beta_prior, beta_prior_weight)
+                penalty.backward()
+                entry['beta_penalty'] = float(penalty.detach())
+                entry['prior_beta_gradient'] = flow.raw_beta.grad.item() - entry['raw_beta_gradient']
         if learn_initial:
             penalty = initial.penalty()
             if initial_decay:
@@ -372,9 +409,13 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
         if log:
             log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
                 + (f"  grad {entry['raw_beta_gradient']:+.3e}" if train_beta else '')
+                + (f"  prior {entry['beta_penalty']:.3e}" if 'beta_penalty' in entry else '')
                 + (f"  |u| rms {entry['u_rms']:.4f}  |du| {entry['initial_gradient_norm']:.3e}" if learn_initial else '')
                 + f"  cfl {entry['max_cfl']:.2f}")
         optimizer.step()
+        if beta_range is not None:
+            with torch.no_grad():
+                flow.raw_beta.clamp_(beta_range[0] / flow.BETA_SCALE, beta_range[1] / flow.BETA_SCALE)
     kwargs.pop('checkpoint', None)
     with torch.no_grad():
         loss, records = window_loss(flow, current(), dt, observe, backward=False, **kwargs)
@@ -614,6 +655,12 @@ def main():
     p.add_argument('--initial-lr', type=float, default=0.01)
     p.add_argument('--initial-decay', type=float, default=0.0, help='Weight of mean(u^2) in the loss')
     p.add_argument('--fix-beta', action='store_true', help='Keep beta at --beta (with --learn-initial)')
+    p.add_argument('--beta-prior', type=float, nargs=2, metavar=('MEAN', 'SCALE'),
+                   help='Gaussian prior on beta: adds W * ((beta - MEAN) / SCALE)^2 to the loss')
+    p.add_argument('--beta-prior-weight', type=float, default=0.01,
+                   help='W for --beta-prior (window image losses are ~0.1)')
+    p.add_argument('--beta-range', type=float, nargs=2, metavar=('LO', 'HI'),
+                   help='Keep beta in [LO, HI] (projected after each step)')
     p.add_argument('--forcing', choices=('splat', 'gt'), default='splat',
                    help='Oracle C2: buoyancy torque from the GT density instead of the particle splat')
     p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
@@ -637,6 +684,12 @@ def main():
         p.error('Use finite coefficients with positive learning rate and density scale')
     if args.fix_beta and not args.learn_initial:
         p.error('--fix-beta needs --learn-initial (nothing else to train)')
+    if args.fix_beta and (args.beta_prior or args.beta_range):
+        p.error('--beta-prior and --beta-range need a trainable beta (drop --fix-beta)')
+    try:
+        check_beta_options(args.beta, args.beta_prior, args.beta_prior_weight, args.beta_range)
+    except ValueError as exc:
+        p.error(str(exc))
     if args.initial_factor < 1 or not (math.isfinite(args.initial_lr) and args.initial_lr > 0) \
             or not (math.isfinite(args.initial_decay) and args.initial_decay >= 0):
         p.error('Need --initial-factor >= 1, a positive --initial-lr and a nonnegative --initial-decay')
@@ -696,6 +749,8 @@ def main():
               'missing_inflow_births': missing, 'init_circulation': args.init_circulation,
               'learn_initial': args.learn_initial, 'initial_factor': args.initial_factor,
               'initial_lr': args.initial_lr, 'initial_decay': args.initial_decay, 'fix_beta': args.fix_beta,
+              'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
+              'beta_range': args.beta_range,
               'forcing': args.forcing, 'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fd_check:
@@ -716,7 +771,9 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_window(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, initial=initial,
                                 initial_lr=args.initial_lr, initial_decay=args.initial_decay,
-                                train_beta=not args.fix_beta, log=print, **kw)
+                                train_beta=not args.fix_beta, beta_prior=args.beta_prior,
+                                beta_prior_weight=args.beta_prior_weight, beta_range=args.beta_range,
+                                log=print, **kw)
     if initial is not None:                      # roll out and report with the learned initial flow
         with torch.no_grad():
             full = with_initial_circulation(full, initial(full.initial.x))
