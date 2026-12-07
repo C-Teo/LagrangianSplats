@@ -34,6 +34,15 @@ def _inv_softplus(y: float) -> float:
     return y + math.log(-math.expm1(-y))
 
 
+def limit_rate(rate: torch.Tensor, gamma: torch.Tensor, max_rate: float) -> torch.Tensor:
+    """Scale each row of rate [N, 3] down so |rate| <= max_rate * |gamma| (rows already within
+    the bound are returned unchanged; zero gamma gives zero rate)."""
+    bound = max_rate * gamma.norm(dim=-1, keepdim=True)
+    norm = rate.norm(dim=-1, keepdim=True)
+    scale = torch.where(norm > bound, bound / norm.clamp_min(torch.finfo(rate.dtype).tiny), torch.ones_like(norm))
+    return rate * scale
+
+
 class VortexFlow(nn.Module):
     BETA_SCALE = 1e-2
     NU_SCALE = 1e-2
@@ -41,8 +50,22 @@ class VortexFlow(nn.Module):
     def __init__(self, grid: Grid, boundary: str = 'free', *, beta_init=0.0, nu_init=0.0, kappa_init=0.0,
                  fit_beta=True, fit_nu=False, fit_kappa=False, up_axis=1, correction: nn.Module | None = None,
                  gamma_clip: float | None = None, rho_floor: float = 1e-3, volume_max: float | None = None,
-                 max_groups: int = 8, volumes_from_state: bool = False, device=None, dtype=torch.float32):
+                 max_groups: int = 8, volumes_from_state: bool = False, torque_inside_only: bool = False,
+                 stretch_rate_max: float | None = None, device=None, dtype=torch.float32):
         super().__init__()
+        # Stability guards for long rollouts (off by default; see analysis/stage2_blowup_diagnostic.py):
+        #   volume_max          caps V = mass / rho(x); particles in near-empty cells otherwise get V
+        #                       up to mass / rho_floor and a large baroclinic torque.
+        #   torque_inside_only  no baroclinic torque on particles outside the grid, where rho and its
+        #                       gradient are only the clamped border values.
+        #   stretch_rate_max    caps the stretching term per particle at stretch_rate_max * |Gamma|
+        #                       (relative growth rate, 1 / time unit), so close particle pairs cannot
+        #                       amplify each other without bound. Below the cap the term is unchanged.
+        if stretch_rate_max is not None and not stretch_rate_max > 0:
+            raise ValueError('stretch_rate_max must be positive')
+        if volume_max is not None and not volume_max > 0:
+            raise ValueError('volume_max must be positive')
+        self.torque_inside_only, self.stretch_rate_max = torque_inside_only, stretch_rate_max
         # With a conditioning density (fields(state, rho)), particle volumes mass / rho(x) come
         # from that density by default; volumes_from_state takes them from the particles' own
         # splat instead, so an external rho only supplies the torque's density gradient.
@@ -128,9 +151,13 @@ class VortexFlow(nn.Module):
         vel = sample_trilinear(v, x, self.grid)
         grad_x = sample_trilinear(grad.reshape(*self.grid.shape, 9), x, self.grid).view(-1, 3, 3)
         dgamma = stretching(grad_x, state.gamma)
+        if self.stretch_rate_max is not None:
+            dgamma = limit_rate(dgamma, state.gamma, self.stretch_rate_max)
         if rho is not None:
             vol = self.volumes(state, sample_trilinear(f.get('rho_volume', rho), x, self.grid))
             if vol is not None:
+                if self.torque_inside_only:
+                    vol = vol * self.grid.inside(x).to(vol)
                 grad_rho = sample_trilinear(grid_gradient(rho, self.grid), x, self.grid)
                 dgamma = dgamma + self.beta * vol[:, None] * baroclinic(grad_rho, self.up_axis)
         return vel, dgamma

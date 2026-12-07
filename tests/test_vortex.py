@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from vortex_gaussians import (BOUNDARIES, Grid, SpectralPoisson, VortexFlow, VortexState, baroclinic,
                               sample_trilinear, scatter_trilinear, splat_gaussians, stretching)
+from vortex_gaussians.model import limit_rate
 from vortex_gaussians.splat import grid_gradient, variance_groups
 
 D = torch.float64
@@ -247,6 +248,63 @@ class Dynamics(unittest.TestCase):
         self.assertEqual(float(c.gamma[2:].abs().sum()), 0.0)
         with self.assertRaises(ValueError):
             a.append(VortexState(torch.zeros(1, 3), torch.zeros(1, 3), torch.ones(1)))
+
+
+class StabilityGuards(unittest.TestCase):
+    """Guards against the blow-ups in analysis/stage2_blowup_diagnostic.py (off by default)."""
+
+    def blob(self, g, extra=()):
+        gen = torch.Generator().manual_seed(1)
+        x = torch.tensor([11.0, 10.0, 11.0], dtype=D) + 2.0 * torch.randn(200, 3, generator=gen, dtype=D)
+        x = torch.cat([x, torch.tensor(list(extra), dtype=D).view(-1, 3)])
+        n = len(x)
+        gamma = 0.5 * torch.randn(n, 3, generator=gen, dtype=D)
+        return VortexState(x, gamma, torch.full((n,), 2.0, dtype=D), mass=torch.full((n,), 0.1, dtype=D),
+                           s2_rho=torch.full((n,), 2.0, dtype=D))
+
+    def test_limit_rate(self):
+        gamma = torch.tensor([[1.0, 0, 0], [0, 2.0, 0], [0, 0, 0]], dtype=D)
+        rate = torch.tensor([[0.05, 0, 0], [0, 0, 3.0], [1.0, 0, 0]], dtype=D)
+        out = limit_rate(rate, gamma, 0.1)
+        self.assertTrue(torch.equal(out[0], rate[0]))                        # within the bound
+        self.assertAlmostEqual(out[1].norm().item(), 0.2, places=12)          # scaled to 0.1 * |Gamma|
+        self.assertTrue(torch.allclose(out[1] / out[1].norm(), rate[1] / rate[1].norm()))
+        self.assertEqual(out[2].abs().sum().item(), 0.0)                      # no circulation, no growth
+
+    def test_stretch_rate_max_bounds_growth_and_is_inert_when_loose(self):
+        g = Grid((22, 24, 22))
+        st = self.blob(g)
+        free = VortexFlow(g, 'free', dtype=D)
+        loose = VortexFlow(g, 'free', stretch_rate_max=1e9, dtype=D)
+        tight = VortexFlow(g, 'free', stretch_rate_max=0.01, dtype=D)
+        _, r_free = free.rates(st, free.fields(st))
+        _, r_loose = loose.rates(st, loose.fields(st))
+        _, r_tight = tight.rates(st, tight.fields(st))
+        self.assertTrue(torch.equal(r_free, r_loose))
+        self.assertTrue((r_tight.norm(dim=-1) <= 0.01 * st.gamma.norm(dim=-1) * (1 + 1e-12)).all())
+        self.assertGreater((r_free.norm(dim=-1) > 0.01 * st.gamma.norm(dim=-1)).sum().item(), 0)
+        with self.assertRaises(ValueError):
+            VortexFlow(g, 'free', stretch_rate_max=0.0, dtype=D)
+
+    def test_volume_cap_and_no_torque_outside_the_grid(self):
+        g = Grid((22, 24, 22))
+        outside = (g.lengths[0] + 1.0, 10.0, 11.0)                 # just past the x face
+        st = self.blob(g, extra=outside)
+        st = VortexState(st.x, torch.zeros_like(st.gamma), st.s2, st.mass, st.s2_rho)
+        f = VortexFlow(g, 'free', beta_init=0.02, dtype=D).fields(st)
+        rho_x = sample_trilinear(f['rho'], st.x, g)
+
+        plain = VortexFlow(g, 'free', beta_init=0.02, dtype=D)
+        capped = VortexFlow(g, 'free', beta_init=0.02, volume_max=1.0, dtype=D)
+        guarded = VortexFlow(g, 'free', beta_init=0.02, torque_inside_only=True, dtype=D)
+        self.assertGreater(plain.volumes(st, rho_x).max().item(), 1.0)
+        self.assertLessEqual(capped.volumes(st, rho_x).max().item(), 1.0)
+        _, d_plain = plain.rates(st, f)
+        _, d_guard = guarded.rates(st, f)
+        self.assertFalse(g.inside(st.x[-1:]).item())
+        self.assertGreater(d_plain[-1].norm().item(), 0)            # clamped border gradient spins it up
+        self.assertEqual(d_guard[-1].norm().item(), 0.0)
+        self.assertTrue(torch.equal(d_plain[:-1], d_guard[:-1]))   # particles inside are unchanged
 
 
 if __name__ == '__main__':
