@@ -116,11 +116,17 @@ def main():
             per_frame.append(row)
             print(f"{fit.name} frame {frame}: " + '  '.join(
                 f"{n} mse {row[n]['mse']:.4f} cos {row[n]['cosine'] or 0:.3f}" for n in ('stage2', 'stage1', 'persistence')))
+        initial_frame = None
+        if 'initial_velocity' in saved:          # the rollout's start-frame flow (learned with item D)
+            v_gt0, rho0 = gt(start, lengths, scale)
+            initial_frame = {'stage2': masked_metrics(saved['initial_velocity'].float(), v_gt0, rho0 > 0),
+                             'stage1': masked_metrics(stage1(baseline, start, shape, h), v_gt0, rho0 > 0)}
         entry = {
             'fit': str(fit), 'baseline': baseline, 'start': start, 'frames': len(per_frame),
             'init_circulation': info.get('init_circulation') or 'zero', 'forcing': info.get('forcing') or 'splat',
             'boundary': info.get('boundary'), 'beta': info.get('final', {}).get('beta'),
-            'fit_frames': fit_end - start,
+            'fit_frames': fit_end - start, 'learn_initial': bool(info.get('learn_initial')),
+            'initial_frame': initial_frame,
             'mean': {n: summarise([r[n] for r in per_frame if not r['predicted']])
                      for n in ('stage2', 'stage1', 'zero', 'persistence')},
             'mean_predicted': {n: summarise([r[n] for r in per_frame if r['predicted']])
@@ -146,6 +152,15 @@ def main():
                      f"{e['forcing']} | {fmt(e['beta'], 4)} | {fmt(m['stage2']['mse'])} | {fmt(m['stage1']['mse'])} | "
                      f"{fmt(m['zero']['mse'])} | {fmt(m['persistence']['mse'])} | {fmt(m['stage2']['cosine'], 3)} | "
                      f"{fmt(m['stage1']['cosine'], 3)} | {fmt(m['persistence']['cosine'], 3)} |")
+    starts = [e for e in results if e['initial_frame']]
+    if starts:
+        lines += ['', '## Start-frame flow (the rollout\'s initial condition)', '',
+                  '| fit | learned | S2 MSE | S1 MSE | S2 cos | S1 cos |', '|' + '---|' * 6]
+        for e in starts:
+            i = e['initial_frame']
+            lines.append(f"| {Path(e['fit']).name} | {'yes' if e['learn_initial'] else 'no'} | "
+                         f"{fmt(i['stage2']['mse'])} | {fmt(i['stage1']['mse'])} | "
+                         f"{fmt(i['stage2']['cosine'], 3)} | {fmt(i['stage1']['cosine'], 3)} |")
     predicted = [e for e in results if e['mean_predicted']]
     if predicted:
         lines += ['', '## Predicted frames (not seen by the Stage 2 fit)', '',

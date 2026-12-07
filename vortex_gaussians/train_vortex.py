@@ -323,26 +323,61 @@ def scan_beta(flow, window, dt, observe, betas, *, log=None, **kwargs):
 
 def fit_beta(flow, window, dt, observe, *, epochs: int, lr: float, log=None, **kwargs):
     """Adam on beta only. Returns (history, final record)."""
-    if not flow.raw_beta.requires_grad:
-        raise ValueError('beta must be trainable')
-    optimizer = torch.optim.Adam([flow.raw_beta], lr=lr)
+    return fit_window(flow, window, dt, observe, epochs=epochs, lr=lr, log=log, **kwargs)
+
+
+def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=None, initial_lr: float = 0.01,
+               initial_decay: float = 0.0, train_beta: bool = True, log=None, **kwargs):
+    """Adam on beta and/or the initial flow (item D). Returns (history, final record).
+
+    initial: optional InitialFlow; each epoch the window's initial circulation is initial(x_0),
+    and its field u is trained with its own learning rate and an L2 penalty
+    initial_decay * mean(u^2) added to the image loss."""
+    params = []
+    if train_beta:
+        if not flow.raw_beta.requires_grad:
+            raise ValueError('beta must be trainable')
+        params.append({'params': [flow.raw_beta], 'lr': lr})
+    learn_initial = initial is not None and initial.u.requires_grad
+    if learn_initial:
+        params.append({'params': [initial.u], 'lr': initial_lr})
+    if not params:
+        raise ValueError('Nothing to train')
+    optimizer = torch.optim.Adam(params)
+
+    def current():
+        return window if initial is None else with_initial_circulation(window, initial(window.initial.x))
+
     history = []
     for epoch in range(epochs):
         optimizer.zero_grad(set_to_none=True)
-        loss, records = window_loss(flow, window, dt, observe, backward=True, **kwargs)
-        grad = flow.raw_beta.grad
-        if grad is None or not torch.isfinite(grad).all():
-            raise RuntimeError(f'Missing or non-finite beta gradient at epoch {epoch}')
-        entry = {'epoch': epoch, 'beta': flow.beta.item(), 'loss': loss, 'raw_beta_gradient': grad.item(),
+        loss, records = window_loss(flow, current(), dt, observe, backward=True, **kwargs)
+        entry = {'epoch': epoch, 'beta': flow.beta.item(), 'loss': loss,
                  'max_cfl': max(r['max_cfl'] for r in records), 'per_frame': [r['image_l1'] for r in records]}
+        if train_beta:
+            grad = flow.raw_beta.grad
+            if grad is None or not torch.isfinite(grad).all():
+                raise RuntimeError(f'Missing or non-finite beta gradient at epoch {epoch}')
+            entry['raw_beta_gradient'] = grad.item()
+        if learn_initial:
+            penalty = initial.penalty()
+            if initial_decay:
+                (initial_decay * penalty).backward()
+            grad = initial.u.grad
+            if grad is None or not torch.isfinite(grad).all():
+                raise RuntimeError(f'Missing or non-finite initial-flow gradient at epoch {epoch}')
+            entry.update(initial_penalty=float(penalty.detach()), initial_gradient_norm=float(grad.norm()),
+                         u_rms=float(penalty.detach().sqrt()))
         history.append(entry)
         if log:
-            log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}  grad {entry['raw_beta_gradient']:+.3e}"
-                f"  cfl {entry['max_cfl']:.2f}")
+            log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
+                + (f"  grad {entry['raw_beta_gradient']:+.3e}" if train_beta else '')
+                + (f"  |u| rms {entry['u_rms']:.4f}  |du| {entry['initial_gradient_norm']:.3e}" if learn_initial else '')
+                + f"  cfl {entry['max_cfl']:.2f}")
         optimizer.step()
     kwargs.pop('checkpoint', None)
     with torch.no_grad():
-        loss, records = window_loss(flow, window, dt, observe, backward=False, **kwargs)
+        loss, records = window_loss(flow, current(), dt, observe, backward=False, **kwargs)
     return history, {'beta': flow.beta.item(), 'loss': loss, 'per_frame': records}
 
 
@@ -459,6 +494,20 @@ def gt_frames(gt_dir, frames, lengths, grid_scale, device):
     return {t: (v.to(device), rho.to(device)) for t, (v, rho) in data.items()}
 
 
+def stage1_velocity(run, frame, grid, device):
+    """The Stage 1 run's velocity model for `frame`, sampled at the solver nodes (fine-cell
+    coordinates (i + 1/2) * h, as analysis/stage2_velocity_eval.py). CUDA (Taichi) import."""
+    from pathlib import Path
+    from velocity_common.dfrbf import TiDFRBF
+    path = Path(run) / 'frame_velocities' / f'frame_{frame:03d}_velocity.pth'
+    model = TiDFRBF.load(str(path), device=device)          # our own run output
+    axes = [(torch.arange(n, dtype=torch.float32, device=device) + 0.5) * grid.h for n in grid.shape]
+    pts = torch.stack(torch.meshgrid(*axes, indexing='ij'), -1).reshape(-1, 3)
+    with torch.no_grad():
+        v = torch.cat([model(pts[i:i + 65536]) for i in range(0, len(pts), 65536)])
+    return v.view(*grid.shape, 3).float()
+
+
 def gt_circulation(x, velocity, grid):
     """Per-particle circulation that carries the GT vorticity: each grid cell's vorticity x cell
     volume, shared among the particles in it (as in analysis/stage2_scalarsyn.py)."""
@@ -555,8 +604,16 @@ def main():
     p.add_argument('--integrator', choices=('midpoint', 'euler'), default='midpoint')
     p.add_argument('--no-checkpoint', action='store_true')
     p.add_argument('--no-inflow', action='store_true', help='Ablation: skip inflow groups')
-    p.add_argument('--init-circulation', choices=('zero', 'gt'), default='zero',
-                   help='Oracle C1: start from the GT vorticity at the start frame')
+    p.add_argument('--init-circulation', choices=('zero', 'gt', 'stage1'), default='zero',
+                   help='Initial circulation: zero (from rest), gt (oracle C1) or the baseline run\'s '
+                        'Stage 1 velocity at the start frame')
+    p.add_argument('--learn-initial', action='store_true',
+                   help='Item D: learn the initial flow (a coarse velocity-like field whose curl gives '
+                        'Gamma_0), starting from --init-circulation')
+    p.add_argument('--initial-factor', type=int, default=2, help='Coarsening of the learned initial field')
+    p.add_argument('--initial-lr', type=float, default=0.01)
+    p.add_argument('--initial-decay', type=float, default=0.0, help='Weight of mean(u^2) in the loss')
+    p.add_argument('--fix-beta', action='store_true', help='Keep beta at --beta (with --learn-initial)')
     p.add_argument('--forcing', choices=('splat', 'gt'), default='splat',
                    help='Oracle C2: buoyancy torque from the GT density instead of the particle splat')
     p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
@@ -578,6 +635,11 @@ def main():
         p.error('--max-substeps must be at least --substeps')
     if not all(map(math.isfinite, (args.lr, args.beta, args.rho_scale))) or min(args.lr, args.rho_scale) <= 0:
         p.error('Use finite coefficients with positive learning rate and density scale')
+    if args.fix_beta and not args.learn_initial:
+        p.error('--fix-beta needs --learn-initial (nothing else to train)')
+    if args.initial_factor < 1 or not (math.isfinite(args.initial_lr) and args.initial_lr > 0) \
+            or not (math.isfinite(args.initial_decay) and args.initial_decay >= 0):
+        p.error('Need --initial-factor >= 1, a positive --initial-lr and a nonnegative --initial-decay')
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')
 
@@ -592,7 +654,19 @@ def main():
     if args.init_circulation == 'gt' or args.forcing == 'gt':
         gt = gt_frames(args.gt_dir, range(args.start, args.start + total + 1), setup.lengths,
                        args.grid_scale, device)
-    if args.init_circulation == 'gt':
+    initial = None
+    if args.learn_initial or args.init_circulation == 'stage1':
+        from .initial_flow import InitialFlow
+        start_velocity = {'zero': None, 'gt': gt[args.start][0] if gt else None,
+                          'stage1': stage1_velocity(args.baseline, args.start, grid, device)
+                          if args.init_circulation == 'stage1' else None}[args.init_circulation]
+        initial = InitialFlow(grid, args.initial_factor if args.learn_initial else 1, init=start_velocity,
+                              trainable=args.learn_initial, device=device)
+        if not args.learn_initial:
+            with torch.no_grad():
+                full = with_initial_circulation(full, initial(full.initial.x))
+            initial = None
+    elif args.init_circulation == 'gt':
         full = with_initial_circulation(full, gt_circulation(full.initial.x, gt[args.start][0], grid))
     window = full.truncate(args.frames)          # the fitted part; full adds the predicted frames
     inflow = window.inflow
@@ -620,6 +694,8 @@ def main():
               'rho_scale': args.rho_scale, 'beta_init': args.beta, 'lr': args.lr, 'epochs': args.epochs,
               'initial_particles': window.initial.n, 'inflow_births': sorted(inflow),
               'missing_inflow_births': missing, 'init_circulation': args.init_circulation,
+              'learn_initial': args.learn_initial, 'initial_factor': args.initial_factor,
+              'initial_lr': args.initial_lr, 'initial_decay': args.initial_decay, 'fix_beta': args.fix_beta,
               'forcing': args.forcing, 'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fd_check:
@@ -638,7 +714,13 @@ def main():
         else:
             print('scan: every beta diverged')
     torch.cuda.reset_peak_memory_stats()
-    history, final = fit_beta(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, log=print, **kw)
+    history, final = fit_window(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, initial=initial,
+                                initial_lr=args.initial_lr, initial_decay=args.initial_decay,
+                                train_beta=not args.fix_beta, log=print, **kw)
+    if initial is not None:                      # roll out and report with the learned initial flow
+        with torch.no_grad():
+            full = with_initial_circulation(full, initial(full.initial.x))
+        torch.save({'u': initial.u.detach().cpu(), 'factor': initial.factor}, args.out / 'initial_flow.pt')
     report.update(history=history, final=final, peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 2 ** 30)
 
     # Roll out the fitted and predicted frames at the fitted beta: velocity grids for evaluation,
@@ -659,7 +741,8 @@ def main():
         report['rollout'] = records
         grids = {t: flow.fields(s)['v'].cpu() for t, s in zip(frames, states)}
         torch.save({'grid_shape': shape, 'h': grid.h, 'origin': origin, 'velocity': grids,
-                    'fit_frames': args.frames}, args.out / 'velocity_grids.pt')
+                    'fit_frames': args.frames, 'initial_velocity': flow.fields(full.initial)['v'].cpu()},
+                   args.out / 'velocity_grids.pt')
         fit_end = args.start + args.frames
         shown = [full.start + 1, fit_end] + ([frames[-1]] if frames[-1] > fit_end else [])
         for t in shown:
