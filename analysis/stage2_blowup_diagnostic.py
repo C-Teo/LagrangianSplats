@@ -6,7 +6,15 @@ or inflow birth), volume V = mass / rho(x) as the torque uses it, the splat dens
 (the floor is flow.rho_floor), mass, position, whether they are inside the grid, and the
 two sources of dGamma/dt: baroclinic beta * V * |grad rho x e_up| and stretching |(Gamma.grad) v|.
 Also the percentiles of V and |Gamma| over all particles, and how many particles sit at the
-density floor or outside the grid.
+density floor or outside the grid, and how many sit at the circulation clip (|Gamma| at
+--gamma-clip, i.e. the clip is active for them).
+
+--initial-flow loads a learned initial flow (initial_flow.pt from train_vortex --learn-initial)
+so the fixed Stage 2 configuration can be checked:
+
+    uv run --no-sync python -m analysis.stage2_blowup_diagnostic --baseline log/stage1/... \\
+        --frames 20 --beta 0.0075 --initial-flow results/<fit>/initial_flow.pt \\
+        --torque-inside-only --stretch-rate-max 1.0 --gamma-clip 85 --tag <name>
 
     uv run --no-sync python -m analysis.stage2_blowup_diagnostic --baseline log/stage1/... \\
         --frames 20 --beta 0.008 --init-circulation gt
@@ -18,6 +26,13 @@ from __future__ import annotations
 import torch
 
 QUANTILES = (0.5, 0.9, 0.99, 0.999, 1.0)
+
+
+def at_clip(gamma_norm: torch.Tensor, clip: float | None, rtol: float = 1e-4) -> torch.Tensor:
+    """Boolean mask of particles whose |Gamma| sits at the clip (clip_norm scaled them down)."""
+    if clip is None:
+        return torch.zeros_like(gamma_norm, dtype=torch.bool)
+    return gamma_norm >= clip * (1 - rtol)
 
 
 def group_labels(window) -> list[str]:
@@ -55,6 +70,7 @@ def frame_report(flow, state, labels, top=10):
     t = particle_terms(flow, state)
     q = torch.tensor(QUANTILES, dtype=t['volume'].dtype, device=t['volume'].device)
     floor = t['rho_x'] <= flow.rho_floor
+    clipped = at_clip(t['gamma'], flow.gamma_clip)
     order = torch.argsort(t['gamma'], descending=True)
     top_idx = order[:top]
     top50 = order[:50]
@@ -72,6 +88,9 @@ def frame_report(flow, state, labels, top=10):
         'mass_quantiles': torch.quantile(t['mass'].double(), q.double()).tolist(),
         'at_density_floor': int(floor.sum()),
         'outside_grid': int((~t['inside']).sum()),
+        'at_gamma_clip': int(clipped.sum()),
+        'at_gamma_clip_groups': {g: sum(labels[i] == g for i in torch.where(clipped)[0].tolist())
+                                 for g in sorted({labels[i] for i in torch.where(clipped)[0].tolist()})},
         'top50_at_floor': int(floor[top50].sum()),
         'top50_outside': int((~t['inside'][top50]).sum()),
         'top50_groups': {g: sum(labels[i] == g for i in top50.tolist()) for g in sorted({labels[i] for i in top50.tolist()})},
@@ -107,6 +126,9 @@ def main():
     p.add_argument('--torque-inside-only', action='store_true')
     p.add_argument('--stretch-rate-max', type=float)
     p.add_argument('--gamma-clip', type=float)
+    p.add_argument('--fill-missing-inflow', action='store_true')
+    p.add_argument('--initial-flow', type=Path,
+                   help='Learned initial flow (initial_flow.pt); overrides --init-circulation')
     p.add_argument('--tag', default='')
     args = p.parse_args()
     if not torch.cuda.is_available():
@@ -114,9 +136,19 @@ def main():
     if not (math.isfinite(args.beta) and args.frames > 0):
         p.error('Need a finite beta and a positive frame count')
 
-    setup = load_scalarsyn(args.baseline, args.data_dir, args.start, args.frames, max_cameras=1)
+    setup = load_scalarsyn(args.baseline, args.data_dir, args.start, args.frames, max_cameras=1,
+                           fill_inflow=args.fill_missing_inflow)
     window, grid = setup.window, setup.grid
-    if args.init_circulation == 'gt':
+    if args.initial_flow:
+        from vortex_gaussians.initial_flow import InitialFlow
+        saved = torch.load(args.initial_flow, map_location=setup.device, weights_only=True)  # our own output
+        initial = InitialFlow(grid, int(saved['factor']), trainable=False, device=setup.device)
+        if tuple(saved['u'].shape) != tuple(initial.u.shape):
+            p.error(f"Initial flow {tuple(saved['u'].shape)} does not match the grid ({tuple(initial.u.shape)})")
+        with torch.no_grad():
+            initial.u.copy_(saved['u'])
+            window = with_initial_circulation(window, initial(window.initial.x))
+    elif args.init_circulation == 'gt':
         gt = gt_frames(args.gt_dir, [args.start], setup.lengths, 2, setup.device)
         window = with_initial_circulation(window, gt_circulation(window.initial.x, gt[args.start][0], grid))
     flow = VortexFlow(grid, 'free', beta_init=args.beta, fit_beta=False, device=setup.device,
@@ -125,7 +157,9 @@ def main():
     labels = group_labels(window)
 
     report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'beta': args.beta,
-              'init_circulation': args.init_circulation, 'rho_floor': flow.rho_floor,
+              'filled_inflow': setup.filled_inflow,
+              'init_circulation': 'learned' if args.initial_flow else args.init_circulation,
+              'initial_flow': str(args.initial_flow) if args.initial_flow else None, 'rho_floor': flow.rho_floor,
               'volume_max': flow.volume_max, 'gamma_clip': flow.gamma_clip,
               'torque_inside_only': flow.torque_inside_only, 'stretch_rate_max': flow.stretch_rate_max,
               'quantiles': list(QUANTILES)}
@@ -150,7 +184,8 @@ def main():
             top = r['top'][0]
             print(f"frame {frame}: max|G| {r['gamma_quantiles'][-1]:.1f} (p99 {r['gamma_quantiles'][2]:.2f}), "
                   f"V p50/p99/max {r['volume_quantiles'][0]:.3g}/{r['volume_quantiles'][2]:.3g}/"
-                  f"{r['volume_quantiles'][-1]:.3g}, floor {r['at_density_floor']}, outside {r['outside_grid']}; "
+                  f"{r['volume_quantiles'][-1]:.3g}, floor {r['at_density_floor']}, outside {r['outside_grid']}, "
+                  f"at clip {r['at_gamma_clip']} {r['at_gamma_clip_groups']}; "
                   f"top: {top['group']} V {top['volume']:.3g} rho {top['rho_x']:.3g} torque {top['torque']:.3g} "
                   f"stretch {top['stretch']:.3g} inside {top['inside']} y {top['x'][1]:.1f}; "
                   f"top50 at floor {r['top50_at_floor']}, outside {r['top50_outside']}, groups {r['top50_groups']}")
