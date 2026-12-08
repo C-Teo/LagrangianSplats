@@ -17,7 +17,7 @@ import torch
 
 from vortex_gaussians import Grid, VortexFlow
 from vortex_gaussians.train_vortex import (Appearance, Window, check_beta_options, finite_difference_check, fit_beta,
-                                           fit_window, frozen_positions, image_observer, image_scores, particles_from_raw, scan_beta,
+                                           fill_missing_inflow, fit_window, frozen_positions, image_observer, image_scores, particles_from_raw, scan_beta,
                                            window_loss)
 
 D = torch.float64
@@ -424,3 +424,30 @@ class TestBetaPriorAndRange(unittest.TestCase):
         with self.assertRaises(ValueError):                  # a prior needs a trainable beta
             fit_window(fx.flow(TRUE_BETA, fit=False), fx.window, DT, fx.observe, epochs=1, lr=0.1,
                        initial=None, train_beta=False, beta_prior=(TRUE_BETA, 1.0), beta_prior_weight=1.0)
+
+
+class TestFillMissingInflow(unittest.TestCase):
+    """Stand-ins for the inflow births Stage 1 never creates (10, 20, ...)."""
+
+    @staticmethod
+    def group(value):
+        return {'_xyz': torch.full((4, 3), float(value)), '_opacity': torch.full((4, 1), float(value))}
+
+    def test_fills_gaps_from_the_previous_birth(self):
+        groups = {b: self.group(b) for b in (8, 9, 11, 12)}
+        filled, sources = fill_missing_inflow(groups, range(8, 13))
+        self.assertEqual(list(filled), [8, 9, 10, 11, 12])
+        self.assertEqual(sources, {10: 9})
+        self.assertTrue(torch.equal(filled[10]['_xyz'], groups[9]['_xyz']))
+        filled[10]['_xyz'] += 1                                  # a copy, not a view
+        self.assertEqual(groups[9]['_xyz'][0, 0].item(), 9.0)
+
+    def test_first_birth_uses_the_next_group(self):
+        filled, sources = fill_missing_inflow({2: self.group(2), 3: self.group(3)}, range(1, 4))
+        self.assertEqual(sources, {1: 2})
+
+    def test_nothing_missing_or_no_inflow(self):
+        groups = {1: self.group(1), 2: self.group(2)}
+        filled, sources = fill_missing_inflow(groups, range(1, 3))
+        self.assertEqual((list(filled), sources), ([1, 2], {}))
+        self.assertEqual(fill_missing_inflow({}, range(1, 5)), ({}, {}))

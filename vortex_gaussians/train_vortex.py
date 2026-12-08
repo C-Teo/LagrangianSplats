@@ -489,6 +489,28 @@ def baseline_inflow_groups(run, first_birth, last_birth, device):
     return dict(sorted(groups.items()))
 
 
+def fill_missing_inflow(groups: dict, births) -> tuple[dict, dict]:
+    """Stand-ins for inflow births the Stage 1 baseline never created.
+
+    Stage 1 hands inflow groups from one window to the next. When a window inherits a full set
+    (window 1 inherits births 1..9 from window 0), the slot for its new group lies past the last
+    advected step, so births 10, 20, ... are never initialised. Each missing birth b gets a copy
+    of the nearest existing group (b - 1 preferred, then b + 1, b - 2, ...): every group is drawn
+    from the same fixed inflow region, so the copy stands in for the source's output that frame.
+
+    Returns (groups with the stand-ins, {missing birth: source birth})."""
+    if not groups:
+        return dict(groups), {}
+    filled, sources = dict(groups), {}
+    for b in births:
+        if b in groups:
+            continue
+        source = min(groups, key=lambda g: (abs(g - b), g > b))
+        filled[b] = {k: v.clone() for k, v in groups[source].items()}
+        sources[b] = source
+    return dict(sorted(filled.items())), sources
+
+
 def build_window(anchor_tensors, sh_degree, inflow_groups, start, frames, transform, lengths, *,
                  vortex_sigma, density_sigma, rho_scale, grid_origin):
     kw = dict(vortex_sigma=vortex_sigma, density_sigma=density_sigma, rho_scale=rho_scale,
@@ -559,7 +581,7 @@ def gt_circulation(x, velocity, grid):
 
 
 def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2, rho_scale=1.3e7,
-                   split='train', max_cameras=None, inflow=True):
+                   split='train', max_cameras=None, inflow=True, fill_inflow=False):
     """Window, cameras and CUDA renderer for a ScalarSyn baseline run (CUDA only).
 
     Returns a namespace with grid, dt, window, cameras, render(camera, gaussians),
@@ -589,6 +611,10 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
     sh_degree, anchor = read_anchor(baseline / 'frame_gaussians' / f'frame_{start:03d}_gaussian.pth')
     anchor = {k: v.to(device) for k, v in anchor.items()}
     groups = baseline_inflow_groups(baseline, start + 1, start + frames, device) if inflow else {}
+    missing = [b for b in range(start + 1, start + frames + 1) if b not in groups]
+    filled = {}
+    if fill_inflow:
+        groups, filled = fill_missing_inflow(groups, range(start + 1, start + frames + 1))
     window = build_window(anchor, sh_degree, groups, start, frames, transform, lengths,
                           vortex_sigma=grid.h, density_sigma=grid.h, rho_scale=rho_scale, grid_origin=origin)
     cameras = {t: frame_cameras(data_dir, settings, scene_metadata, t, split, max_cameras)
@@ -605,7 +631,7 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
         to_world=lambda c: world_positions(c, transform, lengths, origin),
         load_cameras=lambda frames, split_, limit=None: {
             t: frame_cameras(data_dir, settings, scene_metadata, t, split_, limit) for t in frames},
-        missing_inflow=[b for b in range(start + 1, start + frames + 1) if b not in groups])
+        missing_inflow=[b for b in missing if b not in filled], filled_inflow=filled)
 
 
 def main():
@@ -645,6 +671,9 @@ def main():
     p.add_argument('--integrator', choices=('midpoint', 'euler'), default='midpoint')
     p.add_argument('--no-checkpoint', action='store_true')
     p.add_argument('--no-inflow', action='store_true', help='Ablation: skip inflow groups')
+    p.add_argument('--fill-missing-inflow', action='store_true',
+                   help='Stand in for inflow births Stage 1 never created (10, 20, ...) with a copy of '
+                        'the nearest existing group')
     p.add_argument('--init-circulation', choices=('zero', 'gt', 'stage1'), default='zero',
                    help='Initial circulation: zero (from rest), gt (oracle C1) or the baseline run\'s '
                         'Stage 1 velocity at the start frame')
@@ -684,6 +713,8 @@ def main():
         p.error('Use finite coefficients with positive learning rate and density scale')
     if args.fix_beta and not args.learn_initial:
         p.error('--fix-beta needs --learn-initial (nothing else to train)')
+    if args.no_inflow and args.fill_missing_inflow:
+        p.error('--fill-missing-inflow needs inflow (drop --no-inflow)')
     if args.fix_beta and (args.beta_prior or args.beta_range):
         p.error('--beta-prior and --beta-range need a trainable beta (drop --fix-beta)')
     try:
@@ -699,7 +730,7 @@ def main():
     total = args.frames + args.predict
     setup = load_scalarsyn(args.baseline, args.data_dir, args.start, total, grid_scale=args.grid_scale,
                            rho_scale=args.rho_scale, split=args.split, max_cameras=args.max_cameras,
-                           inflow=not args.no_inflow)
+                           inflow=not args.no_inflow, fill_inflow=args.fill_missing_inflow)
     grid, dt, full, cameras, render, to_world = (setup.grid, setup.dt, setup.window, setup.cameras,
                                                  setup.render, setup.to_world)
     shape, device, origin = grid.shape, setup.device, setup.origin
@@ -737,6 +768,7 @@ def main():
           f'{len(inflow)} inflow groups ({window.appearance.n} total), '
           f'{sum(len(cameras[t]) for t in window.observed_frames)} camera images; '
           f'missing inflow births: {missing or "none"}'
+          + (f' (stand-ins from births {setup.filled_inflow})' if setup.filled_inflow else '')
           + (f'; then {args.predict} predicted frames (missing births {setup.missing_inflow[len(missing):] or "none"})'
              if args.predict else ''))
     report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'split': args.split,
@@ -746,7 +778,8 @@ def main():
               'max_cfl': args.max_cfl, 'max_substeps': args.max_substeps, 'predict': args.predict,
               'rho_scale': args.rho_scale, 'beta_init': args.beta, 'lr': args.lr, 'epochs': args.epochs,
               'initial_particles': window.initial.n, 'inflow_births': sorted(inflow),
-              'missing_inflow_births': missing, 'init_circulation': args.init_circulation,
+              'missing_inflow_births': missing, 'filled_inflow_births': setup.filled_inflow,
+              'init_circulation': args.init_circulation,
               'learn_initial': args.learn_initial, 'initial_factor': args.initial_factor,
               'initial_lr': args.initial_lr, 'initial_decay': args.initial_decay, 'fix_beta': args.fix_beta,
               'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
