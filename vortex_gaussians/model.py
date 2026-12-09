@@ -124,7 +124,11 @@ class VortexFlow(nn.Module):
         v, grad = self.poisson.velocity(omega)
         out = {'omega': omega, 'v_vortex': v, 'projection_residual': self.poisson.last_projection_residual}
         if self.correction is not None:
-            v_corr = self.correction(self._points.reshape(-1, 3)).reshape(*self.grid.shape, 3)
+            if hasattr(self.correction, 'grid_velocity'):      # e.g. LatticeDFRBF: exact on the nodes
+                v_corr = self.correction.grid_velocity()
+            else:
+                v_corr = self.correction(self._points.reshape(-1, 3)).reshape(*self.grid.shape, 3)
+            out['v_corr'] = v_corr
             v = v + v_corr
             grad = grad + grid_gradient(v_corr, self.grid)
             out['correction_penalty'] = (v_corr ** 2).mean()

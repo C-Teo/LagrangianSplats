@@ -349,9 +349,18 @@ def check_beta_options(beta_init, beta_prior=None, beta_prior_weight=0.0, beta_r
             raise ValueError(f'Initial beta {beta_init} is outside the range [{lo}, {hi}]')
 
 
+def trainable_correction(flow):
+    """flow.correction if it is a trainable correction field (has penalty() and trainable
+    parameters), else None."""
+    c = getattr(flow, 'correction', None)
+    if c is None or not hasattr(c, 'penalty') or not any(q.requires_grad for q in c.parameters()):
+        return None
+    return c
+
+
 def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=None, initial_lr: float = 0.01,
                initial_decay: float = 0.0, train_beta: bool = True, beta_prior=None, beta_prior_weight: float = 0.0,
-               beta_range=None, log=None, **kwargs):
+               beta_range=None, correction_lr: float = 1e-3, correction_weight: float = 0.0, log=None, **kwargs):
     """Adam on beta and/or the initial flow (item D). Returns (history, final record).
 
     initial: optional InitialFlow; each epoch the window's initial circulation is initial(x_0),
@@ -362,7 +371,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
       beta_prior = (mean, scale) adds beta_prior_weight * ((beta - mean) / scale)^2 to the loss;
       beta_range = (lo, hi) projects beta back into [lo, hi] after every step.
     The logged 'raw_beta_gradient' is the image-loss gradient only; the prior's part is logged
-    separately."""
+    separately.
+
+    A trainable flow.correction with a penalty() (the correction field v_corr, e.g.
+    LatticeDFRBF) is trained too, with Adam at correction_lr and correction_weight * penalty()
+    (Plan 2's lambda_c * mean |v_corr|^2) added to the image loss."""
     # flow.beta is raw_beta * BETA_SCALE in the parameter's dtype: a beta clamped to a bound in an
     # earlier window can read back a rounding error outside it (float32: 0.005 -> 0.004999999888).
     check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range,
@@ -377,6 +390,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
     learn_initial = initial is not None and initial.u.requires_grad
     if learn_initial:
         params.append({'params': [initial.u], 'lr': initial_lr})
+    vcorr = trainable_correction(flow)
+    if vcorr is not None:
+        if not (math.isfinite(correction_weight) and correction_weight >= 0):
+            raise ValueError('The correction weight must be finite and non-negative')
+        params.append({'params': [q for q in vcorr.parameters() if q.requires_grad], 'lr': correction_lr})
     if not params:
         raise ValueError('Nothing to train')
     optimizer = torch.optim.Adam(params)
@@ -409,12 +427,22 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 raise RuntimeError(f'Missing or non-finite initial-flow gradient at epoch {epoch}')
             entry.update(initial_penalty=float(penalty.detach()), initial_gradient_norm=float(grad.norm()),
                          u_rms=float(penalty.detach().sqrt()))
+        if vcorr is not None:
+            penalty = vcorr.penalty()
+            if correction_weight:
+                (correction_weight * penalty).backward()
+            grads = [q.grad for q in vcorr.parameters() if q.requires_grad]
+            if any(g is None or not torch.isfinite(g).all() for g in grads):
+                raise RuntimeError(f'Missing or non-finite correction-field gradient at epoch {epoch}')
+            entry.update(correction_penalty=float(penalty.detach()), correction_rms=float(penalty.detach().sqrt()),
+                         correction_gradient_norm=float(torch.cat([g.flatten() for g in grads]).norm()))
         history.append(entry)
         if log:
             log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
                 + (f"  grad {entry['raw_beta_gradient']:+.3e}" if train_beta else '')
                 + (f"  prior {entry['beta_penalty']:.3e}" if 'beta_penalty' in entry else '')
                 + (f"  |u| rms {entry['u_rms']:.4f}  |du| {entry['initial_gradient_norm']:.3e}" if learn_initial else '')
+                + (f"  |v_corr| rms {entry['correction_rms']:.4f}" if vcorr is not None else '')
                 + f"  cfl {entry['max_cfl']:.2f}")
         optimizer.step()
         if beta_range is not None:
@@ -638,14 +666,16 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
         missing_inflow=[b for b in missing if b not in filled], filled_inflow=filled)
 
 
-def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb):
+def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb, *, make_vcorr=None,
+                      vcorr_kw=None):
     """--chain: fit start..start+frames window by window (vortex_gaussians/chain.py) and write
     the same outputs as a single-window fit (fit.json, velocity_grids.pt with every frame
     fitted, renders), plus image scores on both camera splits for every frame and the learned
-    initial flow / per-window corrections."""
+    initial flow / per-window corrections, and with make_vcorr each window's correction field
+    v_corr (velocity_correction_XXX.pt; velocity_grids.pt then also holds the vortex part alone)."""
     import json
 
-    from .chain import fit_chain
+    from .chain import fit_chain, use_correction
     from .initial_flow import InitialFlow
     grid, render, to_world, cameras = setup.grid, setup.render, setup.to_world, setup.cameras
     make = (lambda: InitialFlow(grid, args.initial_factor, device=setup.device)) \
@@ -656,14 +686,17 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
                     first_initial=initial, correction=args.chain_correction, make_correction=make,
                     train_beta=not args.fix_beta, initial_lr=args.initial_lr, initial_decay=args.initial_decay,
                     beta_prior=args.beta_prior, beta_prior_weight=args.beta_prior_weight,
-                    beta_range=args.beta_range, log=print, **kw)
+                    beta_range=args.beta_range, make_velocity_correction=make_vcorr, log=print,
+                    **(vcorr_kw or {}), **kw)
     windows = []
     for w in out['windows']:
         module = w.get('initial')
         if module is not None:
             name = 'initial_flow.pt' if w['start'] == args.start else f"correction_{w['start']:03d}.pt"
             torch.save({'u': module.u.detach().cpu(), 'factor': module.factor}, args.out / name)
-        windows.append({k: v for k, v in w.items() if k != 'initial'})
+        if w.get('velocity_correction') is not None:
+            torch.save(w['velocity_correction'].state(), args.out / f"velocity_correction_{w['start']:03d}.pt")
+        windows.append({k: v for k, v in w.items() if k not in ('initial', 'velocity_correction')})
     frames = sorted(out['states'])
     report.update(chain=args.chain, chain_correction=args.chain_correction, windows=windows,
                   chain_error=out['error'], rollout=out['records'],
@@ -671,11 +704,23 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
                   peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 2 ** 30 if torch.cuda.is_available() else None)
     if frames:
         with torch.no_grad():
-            grids = {t: flow.fields(out['states'][t])['v'].cpu() for t in frames}
-            torch.save({'grid_shape': grid.shape, 'h': grid.h, 'origin': setup.origin, 'velocity': grids,
-                        'fit_frames': len(frames), 'windows': [(w['start'], w['frames']) for w in windows],
-                        'initial_velocity': flow.fields(out['initial'])['v'].cpu()},
-                       args.out / 'velocity_grids.pt')
+            vcorr_at = out['velocity_corrections']
+
+            def fields_at(t, state):                 # each frame with its own window's v_corr
+                with use_correction(flow, vcorr_at.get(t, flow.correction)):
+                    return flow.fields(state)
+
+            fields = {t: fields_at(t, out['states'][t]) for t in frames}
+            first = fields_at(args.start, out['initial'])
+            saved = {'grid_shape': grid.shape, 'h': grid.h, 'origin': setup.origin,
+                     'velocity': {t: f['v'].cpu() for t, f in fields.items()},
+                     'fit_frames': len(frames), 'windows': [(w['start'], w['frames']) for w in windows],
+                     'initial_velocity': first['v'].cpu()}
+            if make_vcorr is not None:
+                saved.update(velocity_vortex={t: f['v_vortex'].cpu() for t, f in fields.items()},
+                             initial_velocity_vortex=first['v_vortex'].cpu())
+            del fields, first
+            torch.save(saved, args.out / 'velocity_grids.pt')
             other = 'test' if args.split == 'train' else 'train'
             splits = {args.split: cameras, other: setup.load_cameras(frames, other, args.max_cameras)}
             positions = {t: out['states'][t].x for t in frames}
@@ -766,6 +811,14 @@ def main():
     p.add_argument('--chain-correction', choices=('learn', 'none'), default='learn',
                    help='Windows after the first: learn a penalised correction to the carried circulation '
                         '(same --initial-* settings), or keep it as carried')
+    p.add_argument('--vcorr-kernels', type=int, default=0,
+                   help='Correction field v_corr (Plan 2 section 1.3): about this many divergence-free RBF '
+                        'kernels on a lattice of the grid (nearest lattice; 0 = pure vortex model). With '
+                        '--chain, one field per window')
+    p.add_argument('--vcorr-radius', type=float, default=2.0, help='v_corr kernel radius in lattice spacings')
+    p.add_argument('--vcorr-lr', type=float, default=1e-3, help='Adam step on the v_corr kernel weights')
+    p.add_argument('--vcorr-weight', type=float, default=1.0,
+                   help='lambda_c: weight of mean |v_corr|^2 over the grid in the loss')
     p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
@@ -798,6 +851,10 @@ def main():
     if args.initial_factor < 1 or not (math.isfinite(args.initial_lr) and args.initial_lr > 0) \
             or not (math.isfinite(args.initial_decay) and args.initial_decay >= 0):
         p.error('Need --initial-factor >= 1, a positive --initial-lr and a nonnegative --initial-decay')
+    if args.vcorr_kernels < 0 or not (math.isfinite(args.vcorr_radius) and args.vcorr_radius > 0) \
+            or not (math.isfinite(args.vcorr_lr) and args.vcorr_lr > 0) \
+            or not (math.isfinite(args.vcorr_weight) and args.vcorr_weight >= 0):
+        p.error('Need --vcorr-kernels >= 0, positive --vcorr-radius and --vcorr-lr, nonnegative --vcorr-weight')
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')
 
@@ -837,6 +894,17 @@ def main():
     kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator,
               forcing={t: rho for t, (_, rho) in gt.items()} if args.forcing == 'gt' else None,
               max_cfl=args.max_cfl, max_substeps=args.max_substeps)
+    make_vcorr, vcorr_kw, vcorr_report = None, {}, None
+    if args.vcorr_kernels:
+        from .correction import LatticeDFRBF, stride_for_kernels
+        stride = stride_for_kernels(grid.shape, args.vcorr_kernels)
+        make_vcorr = lambda: LatticeDFRBF(grid, stride, args.vcorr_radius, device=device)
+        vcorr_kw = dict(correction_lr=args.vcorr_lr, correction_weight=args.vcorr_weight)
+        vcorr_report = {**make_vcorr().config(), 'requested_kernels': args.vcorr_kernels, 'lr': args.vcorr_lr,
+                        'weight': args.vcorr_weight}
+        flow.correction = make_vcorr()
+        print(f"correction field v_corr: {vcorr_report['n_kernels']} kernels (lattice stride {stride}, "
+              f"radius {args.vcorr_radius:g} spacings), lr {args.vcorr_lr:g}, lambda_c {args.vcorr_weight:g}")
 
     print(f'window frames {args.start}->{args.start + args.frames}: {window.initial.n} initial particles, '
           f'{len(inflow)} inflow groups ({window.appearance.n} total), '
@@ -858,7 +926,8 @@ def main():
               'initial_lr': args.initial_lr, 'initial_decay': args.initial_decay, 'fix_beta': args.fix_beta,
               'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
               'beta_range': args.beta_range,
-              'forcing': args.forcing, 'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
+              'forcing': args.forcing, 'velocity_correction': vcorr_report,
+              'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fd_check:
         report['fd_check'] = finite_difference_check(flow, window, dt, observe, eps=args.fd_eps, **kw)
@@ -876,13 +945,16 @@ def main():
         else:
             print('scan: every beta diverged')
     if args.chain is not None:
-        return run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb)
+        return run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb,
+                                 make_vcorr=make_vcorr, vcorr_kw=vcorr_kw)
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_window(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, initial=initial,
                                 initial_lr=args.initial_lr, initial_decay=args.initial_decay,
                                 train_beta=not args.fix_beta, beta_prior=args.beta_prior,
                                 beta_prior_weight=args.beta_prior_weight, beta_range=args.beta_range,
-                                log=print, **kw)
+                                log=print, **vcorr_kw, **kw)
+    if flow.correction is not None:              # the fitted v_corr (also used for predicted frames)
+        torch.save(flow.correction.state(), args.out / 'velocity_correction.pt')
     if initial is not None:                      # roll out and report with the learned initial flow
         with torch.no_grad():
             full = with_initial_circulation(full, initial(full.initial.x))

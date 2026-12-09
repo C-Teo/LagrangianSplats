@@ -11,12 +11,19 @@ next window as its initial state, like Stage 1's prev_frame_velocity_model:
              Gamma_carried + circulation_from_vorticity(x, curl(u)) with u starting at zero and
              the same L2 penalty on u, so the fit stays close to what the dynamics carried
 
+Correction field (Plan 2 section 1.3, make_velocity_correction): each window gets its own v_corr
+(e.g. a LatticeDFRBF starting at zero), set as flow.correction and fitted with that window; the
+window's rollout then uses it. It is a velocity added to the vortex velocity, unlike the
+circulation correction above, which only changes the carried initial state.
+
 beta is global: the flow keeps its value from one window to the next and each window continues
 fitting it (unless train_beta is False). Inflow groups enter in the window that contains their
 birth frame, in birth order, so the carried state lines up with the full window's appearance.
 """
 
 from __future__ import annotations
+
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
@@ -70,9 +77,20 @@ class CarriedCirculation(nn.Module):
         return self.carried + self.correction(x).to(self.carried)
 
 
+@contextmanager
+def use_correction(flow, module):
+    """Temporarily set flow.correction (e.g. to evaluate a frame with its window's v_corr)."""
+    saved = flow.correction
+    flow.correction = module
+    try:
+        yield flow
+    finally:
+        flow.correction = saved
+
+
 def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epochs: int, lr: float,
               first_initial=None, correction: str = 'learn', make_correction=None, train_beta: bool = True,
-              log=None, **kwargs):
+              make_velocity_correction=None, log=None, **kwargs):
     """Fit start..start+frames of `full` window by window. Returns a dict with
 
       windows    per window: start, frames, history, final, beta after the fit, and (when an
@@ -81,10 +99,15 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
       states     {frame: detached state after the rollout} for every observed frame
       initial    the state the whole rollout started from (window 0's fitted initial state)
       error      None, or the message of the rollout/fit that failed (later windows skipped)
+      velocity_corrections  {frame: the v_corr module its rollout used, or None}, including the
+                 first frame (window 0's)
 
     correction: 'learn' trains make_correction() (an InitialFlow-like module, u starting at
     zero) on top of the carried circulation in windows after the first; 'none' keeps the
     carried circulation and fits only beta there.
+    make_velocity_correction: optional factory of a fresh v_corr per window (see the module
+    doc); each window's module is in windows[k]['velocity_correction']. flow.correction is
+    left at the last window's.
     kwargs go to fit_window (initial_lr, initial_decay, beta_prior, beta_range, substeps, ...)."""
     if window_frames < 1:
         raise ValueError('window_frames must be positive')
@@ -94,14 +117,19 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         raise ValueError("correction='learn' needs make_correction")
     rollout_kw = {k: v for k, v in kwargs.items()
                   if k in ('substeps', 'integrator', 'forcing', 'max_cfl', 'max_substeps')}
-    out = {'windows': [], 'records': [], 'states': {}, 'initial': None, 'error': None}
+    out = {'windows': [], 'records': [], 'states': {}, 'initial': None, 'error': None,
+           'velocity_corrections': {}}
     state = full.initial
     end = full.start + full.frames
     for k, start in enumerate(range(full.start, end, window_frames)):
         window = continue_window(full, state, start, window_frames)
         initial = first_initial if k == 0 else (
             CarriedCirculation(state.gamma, make_correction()) if correction == 'learn' else None)
-        trains = train_beta or (initial is not None and initial.u.requires_grad)
+        vcorr = make_velocity_correction() if make_velocity_correction is not None else None
+        if make_velocity_correction is not None:
+            flow.correction = vcorr
+        trains = (train_beta or (initial is not None and initial.u.requires_grad)
+                  or (vcorr is not None and any(q.requires_grad for q in vcorr.parameters())))
         entry = {'start': start, 'frames': window.frames, 'beta_before': flow.beta.item()}
         if log:
             log(f'--- window {start}->{start + window.frames} ({window.initial.n} particles carried, '
@@ -125,6 +153,10 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
             break
         if k == 0:
             out['initial'] = window.initial.detach()
+            out['velocity_corrections'][start] = flow.correction
+        if vcorr is not None:
+            entry['velocity_correction'] = vcorr
+        out['velocity_corrections'].update({t: flow.correction for t in window.observed_frames})
         entry['beta'] = flow.beta.item()
         entry['loss'] = sum(r['image_l1'] for r in records)
         out['windows'].append(entry)
@@ -135,19 +167,22 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
 
 
 def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initial=None, corrections=None,
-                 **kwargs):
+                 velocity_corrections=None, **kwargs):
     """Re-run a fitted chain without training, from what a --chain fit saves.
 
     windows: [{'start', 'frames', 'beta'}, ...] as in fit.json; window k is rolled out with its
     fitted beta. Window 0 starts from first_initial (the learned InitialFlow, if any), window k
     from the carried state plus corrections[start] (a module like InitialFlow, if any).
-    Returns {'states': {frame: state}, 'initial': state at the first frame, 'records'}; the
+    velocity_corrections: {start: v_corr module} per window; when given, each window is rolled
+    out with flow.correction set to its module (None if absent), as fit_chain did.
+    Returns {'states': {frame: state}, 'initial': state at the first frame, 'records',
+    'velocity_corrections': {frame: module}}; the
     rollout is the one fit_chain ran after each window's fit, so it reproduces fit_chain's states.
     kwargs: rollout options (substeps, integrator, forcing, max_cfl, max_substeps)."""
     rollout_kw = {k: v for k, v in kwargs.items()
                   if k in ('substeps', 'integrator', 'forcing', 'max_cfl', 'max_substeps')}
     corrections = corrections or {}
-    out = {'records': [], 'states': {}, 'initial': None}
+    out = {'records': [], 'states': {}, 'initial': None, 'velocity_corrections': {}}
     state, expected = full.initial, full.start
     for k, w in enumerate(windows):
         start, frames = int(w['start']), int(w['frames'])
@@ -158,6 +193,8 @@ def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initi
             raise ValueError(f'Window {start}->{start + frames} runs past the sequence end')
         initial = first_initial if k == 0 else (
             CarriedCirculation(state.gamma, corrections[start]) if start in corrections else None)
+        if velocity_corrections is not None:
+            flow.correction = velocity_corrections.get(start)
         with torch.no_grad():
             flow.raw_beta.fill_(float(w['beta']) / flow.BETA_SCALE)
             if initial is not None:
@@ -166,6 +203,8 @@ def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initi
                                              **rollout_kw)
         if k == 0:
             out['initial'] = window.initial.detach()
+            out['velocity_corrections'][start] = flow.correction
+        out['velocity_corrections'].update({t: flow.correction for t in window.observed_frames})
         out['records'] += records
         out['states'].update({t: s for t, s in zip(window.observed_frames, states)})
         state, expected = states[-1], start + frames
