@@ -420,6 +420,18 @@ class TestBetaPriorAndRange(unittest.TestCase):
                    {'beta_range': (0.0, TRUE_BETA)}):       # initial beta (2x truth) outside
             with self.assertRaises(ValueError, msg=kw):
                 check_beta_options(2 * TRUE_BETA, **kw)
+        # A beta clamped to a bound and read back from float32 (raw_beta * BETA_SCALE) lands a
+        # rounding error outside it; the per-window check accepts that, but nothing larger.
+        rng = (0.005, 0.045)
+        raw = torch.tensor(rng[0] / VortexFlow.BETA_SCALE, dtype=torch.float32)
+        read_back = (raw * VortexFlow.BETA_SCALE).item()
+        self.assertLess(read_back, rng[0])
+        eps32 = 4 * torch.finfo(torch.float32).eps
+        with self.assertRaises(ValueError):
+            check_beta_options(read_back, beta_range=rng)
+        check_beta_options(read_back, beta_range=rng, rtol=eps32)
+        with self.assertRaises(ValueError):
+            check_beta_options(0.00499, beta_range=rng, rtol=eps32)
         fx = self.fx
         with self.assertRaises(ValueError):                  # a prior needs a trainable beta
             fit_window(fx.flow(TRUE_BETA, fit=False), fx.window, DT, fx.observe, epochs=1, lr=0.1,

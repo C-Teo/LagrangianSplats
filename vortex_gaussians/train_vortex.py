@@ -332,8 +332,9 @@ def beta_prior_penalty(beta: torch.Tensor, prior, weight: float) -> torch.Tensor
     return weight * ((beta - mean) / scale) ** 2
 
 
-def check_beta_options(beta_init, beta_prior=None, beta_prior_weight=0.0, beta_range=None):
-    """Raise ValueError for an invalid prior or range, or an initial beta outside the range."""
+def check_beta_options(beta_init, beta_prior=None, beta_prior_weight=0.0, beta_range=None, rtol=0.0):
+    """Raise ValueError for an invalid prior or range, or an initial beta outside the range.
+    rtol widens the range by rtol * |bound|, e.g. for a beta read back from float32 parameters."""
     if beta_prior is not None:
         mean, scale = beta_prior
         if not (math.isfinite(mean) and math.isfinite(scale) and scale > 0):
@@ -344,7 +345,7 @@ def check_beta_options(beta_init, beta_prior=None, beta_prior_weight=0.0, beta_r
         lo, hi = beta_range
         if not (math.isfinite(lo) and math.isfinite(hi) and lo < hi):
             raise ValueError('The beta range needs finite LO < HI')
-        if not lo <= beta_init <= hi:
+        if not lo - rtol * abs(lo) <= beta_init <= hi + rtol * abs(hi):
             raise ValueError(f'Initial beta {beta_init} is outside the range [{lo}, {hi}]')
 
 
@@ -362,7 +363,10 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
       beta_range = (lo, hi) projects beta back into [lo, hi] after every step.
     The logged 'raw_beta_gradient' is the image-loss gradient only; the prior's part is logged
     separately."""
-    check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range)
+    # flow.beta is raw_beta * BETA_SCALE in the parameter's dtype: a beta clamped to a bound in an
+    # earlier window can read back a rounding error outside it (float32: 0.005 -> 0.004999999888).
+    check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range,
+                       rtol=4 * torch.finfo(flow.raw_beta.dtype).eps)
     params = []
     if train_beta:
         if not flow.raw_beta.requires_grad:
