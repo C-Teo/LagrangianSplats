@@ -634,6 +634,65 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
         missing_inflow=[b for b in missing if b not in filled], filled_inflow=filled)
 
 
+def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb):
+    """--chain: fit start..start+frames window by window (vortex_gaussians/chain.py) and write
+    the same outputs as a single-window fit (fit.json, velocity_grids.pt with every frame
+    fitted, renders), plus image scores on both camera splits for every frame and the learned
+    initial flow / per-window corrections."""
+    import json
+
+    from .chain import fit_chain
+    from .initial_flow import InitialFlow
+    grid, render, to_world, cameras = setup.grid, setup.render, setup.to_world, setup.cameras
+    make = (lambda: InitialFlow(grid, args.initial_factor, device=setup.device)) \
+        if args.chain_correction == 'learn' else None
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    out = fit_chain(flow, full, setup.dt, observe, window_frames=args.chain, epochs=args.epochs, lr=args.lr,
+                    first_initial=initial, correction=args.chain_correction, make_correction=make,
+                    train_beta=not args.fix_beta, initial_lr=args.initial_lr, initial_decay=args.initial_decay,
+                    beta_prior=args.beta_prior, beta_prior_weight=args.beta_prior_weight,
+                    beta_range=args.beta_range, log=print, **kw)
+    windows = []
+    for w in out['windows']:
+        module = w.get('initial')
+        if module is not None:
+            name = 'initial_flow.pt' if w['start'] == args.start else f"correction_{w['start']:03d}.pt"
+            torch.save({'u': module.u.detach().cpu(), 'factor': module.factor}, args.out / name)
+        windows.append({k: v for k, v in w.items() if k != 'initial'})
+    frames = sorted(out['states'])
+    report.update(chain=args.chain, chain_correction=args.chain_correction, windows=windows,
+                  chain_error=out['error'], rollout=out['records'],
+                  final={'beta': flow.beta.item(), 'loss': sum(r['image_l1'] for r in out['records'])},
+                  peak_gpu_memory_gb=torch.cuda.max_memory_allocated() / 2 ** 30 if torch.cuda.is_available() else None)
+    if frames:
+        with torch.no_grad():
+            grids = {t: flow.fields(out['states'][t])['v'].cpu() for t in frames}
+            torch.save({'grid_shape': grid.shape, 'h': grid.h, 'origin': setup.origin, 'velocity': grids,
+                        'fit_frames': len(frames), 'windows': [(w['start'], w['frames']) for w in windows],
+                        'initial_velocity': flow.fields(out['initial'])['v'].cpu()},
+                       args.out / 'velocity_grids.pt')
+            other = 'test' if args.split == 'train' else 'train'
+            splits = {args.split: cameras, other: setup.load_cameras(frames, other, args.max_cameras)}
+            positions = {t: out['states'][t].x for t in frames}
+            report['images'] = {split: image_scores(positions, cams, full.appearance, render, to_world)
+                                for split, cams in splits.items()}
+            for split, sc in report['images'].items():
+                for w in windows:
+                    seg = [t for t in range(w['start'] + 1, w['start'] + w['frames'] + 1) if t in sc]
+                    if seg:
+                        print(f"{split} views, frames {seg[0]}-{seg[-1]}: PSNR "
+                              f"{sum(sc[t]['psnr'] for t in seg) / len(seg):.2f} dB (beta {w['beta']:.5f})")
+            for t in sorted({frames[0], *[w['start'] + w['frames'] for w in windows]} & set(frames)):
+                cam = cameras[t][0]
+                save_rgb(render(cam, full.appearance.view(to_world(out['states'][t].x))), args.out / f'rendered_{t:03d}.png')
+                save_rgb(cam.original_image[:3], args.out / f'observed_{t:03d}.png')
+    (args.out / 'fit.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    print(f"chain: {len(windows)} windows, beta {args.beta:.6f} -> {flow.beta.item():.6f}"
+          + (f"; stopped: {out['error']}" if out['error'] else ''))
+    print(f'Wrote {args.out}')
+
+
 def main():
     import argparse
     import json
@@ -697,6 +756,12 @@ def main():
     p.add_argument('--fd-eps', type=float, default=1e-2)
     p.add_argument('--scan', type=float, nargs=3, metavar=('LO', 'HI', 'N'),
                    help='Also evaluate the loss at N evenly spaced beta values in [LO, HI] (forward only)')
+    p.add_argument('--chain', type=int, metavar='W',
+                   help='Whole-sequence fit: split --frames into windows of W steps, each starting from the '
+                        "previous window's final state (beta carried over)")
+    p.add_argument('--chain-correction', choices=('learn', 'none'), default='learn',
+                   help='Windows after the first: learn a penalised correction to the carried circulation '
+                        '(same --initial-* settings), or keep it as carried')
     p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
@@ -713,6 +778,11 @@ def main():
         p.error('Use finite coefficients with positive learning rate and density scale')
     if args.fix_beta and not args.learn_initial:
         p.error('--fix-beta needs --learn-initial (nothing else to train)')
+    if args.chain is not None:
+        if args.chain < 1:
+            p.error('--chain must be positive')
+        if args.predict or args.scan or args.fd_check:
+            p.error('--chain fits the whole of --frames; drop --predict, --scan and --fd-check')
     if args.no_inflow and args.fill_missing_inflow:
         p.error('--fill-missing-inflow needs inflow (drop --no-inflow)')
     if args.fix_beta and (args.beta_prior or args.beta_range):
@@ -801,6 +871,8 @@ def main():
                   f"{len(report['scan']) - len(finite)} diverged")
         else:
             print('scan: every beta diverged')
+    if args.chain is not None:
+        return run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb)
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_window(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, initial=initial,
                                 initial_lr=args.initial_lr, initial_decay=args.initial_decay,
