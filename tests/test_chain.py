@@ -11,7 +11,7 @@ import unittest
 import torch
 
 from tests.test_train_vortex import DT, TRUE_BETA, Fixture, soft_render
-from vortex_gaussians.chain import CarriedCirculation, continue_window, fit_chain
+from vortex_gaussians.chain import CarriedCirculation, continue_window, fit_chain, replay_chain
 from vortex_gaussians.initial_flow import InitialFlow
 from vortex_gaussians.train_vortex import window_loss, with_initial_circulation
 
@@ -156,10 +156,6 @@ class FitChain(unittest.TestCase):
                 fit_chain(flow, fx.window, DT, fx.observe, epochs=0, lr=0.1, **kw)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ChainOutputs(unittest.TestCase):
     """run_chain_outputs (the --chain branch of train_vortex.main) on the CPU fixture."""
 
@@ -197,3 +193,68 @@ class ChainOutputs(unittest.TestCase):
         self.assertIn('correction_002.pt', files)
         self.assertEqual(report['final']['beta'], report['windows'][-1]['beta'])
         self.assertIn('rendered_004.png', saved)
+
+
+class ReplayChain(unittest.TestCase):
+    """replay_chain rebuilds a fitted chain's rollout from its saved flows and per-window beta."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = Fixture(frames=5, inflow_birth=3)
+
+    def fitted(self, correction):
+        fx = self.fx
+        flow = fx.flow(2 * TRUE_BETA)
+        first = InitialFlow(fx.grid, 2, dtype=D)
+        out = fit_chain(flow, fx.window, DT, fx.observe, window_frames=2, epochs=3, lr=0.2, first_initial=first,
+                        correction=correction, make_correction=lambda: InitialFlow(fx.grid, 2, dtype=D),
+                        initial_lr=0.05, initial_decay=1.0)
+        self.assertIsNone(out['error'])
+        return out
+
+    def saved_flow(self, module):
+        """What run_chain_outputs saves and plan3_image_eval reloads: u and factor only."""
+        flow = InitialFlow(self.fx.grid, module.factor, dtype=D, trainable=False)
+        with torch.no_grad():
+            flow.u.copy_(module.u.detach())
+        return flow
+
+    def check(self, correction):
+        fx = self.fx
+        out = self.fitted(correction)
+        windows = [{'start': w['start'], 'frames': w['frames'], 'beta': w['beta']} for w in out['windows']]
+        self.assertEqual([(w['start'], w['frames']) for w in windows], [(0, 2), (2, 2), (4, 1)])
+        first = self.saved_flow(out['windows'][0]['initial'])
+        corrections = {w['start']: self.saved_flow(w['initial']) for w in out['windows'][1:] if 'initial' in w}
+        self.assertEqual(sorted(corrections), [2, 4] if correction == 'learn' else [])
+        flow = fx.flow(123 * TRUE_BETA)               # beta is reset per window from `windows`
+        rep = replay_chain(flow, fx.window, DT, fx.observe, windows, first_initial=first, corrections=corrections)
+        self.assertEqual(sorted(rep['states']), sorted(out['states']))
+        for t in out['states']:
+            self.assertTrue(torch.equal(rep['states'][t].x, out['states'][t].x), t)
+            self.assertTrue(torch.equal(rep['states'][t].gamma, out['states'][t].gamma), t)
+        self.assertTrue(torch.equal(rep['initial'].gamma, out['initial'].gamma))
+        self.assertAlmostEqual(flow.beta.item(), windows[-1]['beta'], places=12)
+        return out, rep, windows, first, corrections
+
+    def test_reproduces_learned_corrections(self):
+        out, rep, windows, first, corrections = self.check('learn')
+        # Without the corrections the replay differs: they matter.
+        bare = replay_chain(self.fx.flow(TRUE_BETA), self.fx.window, DT, self.fx.observe, windows, first_initial=first)
+        self.assertFalse(torch.equal(bare['states'][4].x, out['states'][4].x))
+
+    def test_reproduces_without_corrections(self):
+        self.check('none')
+
+    def test_rejects_gaps_and_overruns(self):
+        fx = self.fx
+        flow = fx.flow(TRUE_BETA, fit=False)
+        with self.assertRaises(ValueError):
+            replay_chain(flow, fx.window, DT, fx.observe, [{'start': 0, 'frames': 2, 'beta': 0.0},
+                                                           {'start': 3, 'frames': 2, 'beta': 0.0}])
+        with self.assertRaises(ValueError):
+            replay_chain(flow, fx.window, DT, fx.observe, [{'start': 0, 'frames': 9, 'beta': 0.0}])
+
+
+if __name__ == '__main__':
+    unittest.main()

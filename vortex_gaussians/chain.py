@@ -132,3 +132,41 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         out['states'].update({t: s for t, s in zip(window.observed_frames, states)})
         state = states[-1]
     return out
+
+
+def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initial=None, corrections=None,
+                 **kwargs):
+    """Re-run a fitted chain without training, from what a --chain fit saves.
+
+    windows: [{'start', 'frames', 'beta'}, ...] as in fit.json; window k is rolled out with its
+    fitted beta. Window 0 starts from first_initial (the learned InitialFlow, if any), window k
+    from the carried state plus corrections[start] (a module like InitialFlow, if any).
+    Returns {'states': {frame: state}, 'initial': state at the first frame, 'records'}; the
+    rollout is the one fit_chain ran after each window's fit, so it reproduces fit_chain's states.
+    kwargs: rollout options (substeps, integrator, forcing, max_cfl, max_substeps)."""
+    rollout_kw = {k: v for k, v in kwargs.items()
+                  if k in ('substeps', 'integrator', 'forcing', 'max_cfl', 'max_substeps')}
+    corrections = corrections or {}
+    out = {'records': [], 'states': {}, 'initial': None}
+    state, expected = full.initial, full.start
+    for k, w in enumerate(windows):
+        start, frames = int(w['start']), int(w['frames'])
+        if start != expected:
+            raise ValueError(f'Window {k} starts at {start}; the previous window ended at {expected}')
+        window = continue_window(full, state, start, frames)
+        if window.frames != frames:
+            raise ValueError(f'Window {start}->{start + frames} runs past the sequence end')
+        initial = first_initial if k == 0 else (
+            CarriedCirculation(state.gamma, corrections[start]) if start in corrections else None)
+        with torch.no_grad():
+            flow.raw_beta.fill_(float(w['beta']) / flow.BETA_SCALE)
+            if initial is not None:
+                window = with_initial_circulation(window, initial(window.initial.x).detach())
+            _, records, states = window_loss(flow, window, dt, observe, backward=False, keep_states=True,
+                                             **rollout_kw)
+        if k == 0:
+            out['initial'] = window.initial.detach()
+        out['records'] += records
+        out['states'].update({t: s for t, s in zip(window.observed_frames, states)})
+        state, expected = states[-1], start + frames
+    return out
