@@ -1,0 +1,239 @@
+"""Plan 3 image evaluation: score Stage 2 whole-sequence fits with evaluate.py's image metrics.
+
+velocity_evaluation/evaluate.py (evaluate_full_reconstruction) advects Stage 1's frame-0
+Gaussians through every frame with its learned velocities, renders each camera and scores it with
+utils.image_utils.psnr, utils.loss_utils.ssim and LPIPS (VGG and Alex, v0.1) on the raw render
+against cam.original_image; the per-camera scores are in full_reconstruction_evaluation/metrics.txt.
+
+This script does the same for a Stage 2 --chain fit:
+  1. replays the fitted rollout (vortex_gaussians.chain.replay_chain) from what the fit saved:
+     initial_flow.pt, correction_XXX.pt and each window's beta in fit.json, and checks the
+     replayed velocity against the saved velocity_grids.pt;
+  2. renders every train and test camera of each frame with Stage 2's particles and scores it with
+     the same metric calls as evaluate.py (no clamping, same LPIPS models);
+  3. matches each camera to the one Stage 1 scored by comparing the target image with Stage 1's
+     saved images/<split>/cam_XXX_frame_YYY_gt.png, and pairs the scores.
+
+Caveat: the ScalarSyn scene config sets use_test_in_training=True, and every Stage 1 baseline was
+trained that way, so Stage 1 fitted its test view too. Stage 2 fits only the train split. The
+train views are the like-for-like comparison; on the test view only Stage 2 is held out.
+
+    uv run --no-sync python -m analysis.plan3_image_eval results/stage2_chain_s0 ... \
+        [--out results/plan3_image_eval.json]
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+import torch
+
+METRICS = ('psnr', 'ssim', 'lpips_vgg', 'lpips_alex')
+_CAMERA = re.compile(r'Camera (\d+): Frame (\d+), PSNR=([-0-9.eE+naif]+) dB, SSIM=([-0-9.eE+naif]+), '
+                     r'LPIPS-VGG=([-0-9.eE+naif]+), LPIPS-Alex=([-0-9.eE+naif]+)')
+
+
+def parse_full_reconstruction(path):
+    """Per-camera scores of evaluate_full_reconstruction's metrics.txt:
+    {'train': {(camera, frame): {...}}, 'test': {...}}."""
+    out, split = {'train': {}, 'test': {}}, None
+    for line in Path(path).read_text().splitlines():
+        if line.startswith('Train View Metrics'):
+            split = 'train'
+        elif line.startswith('Test View Metrics'):
+            split = 'test'
+        m = _CAMERA.search(line)
+        if m and split:
+            cam, frame = int(m.group(1)), int(m.group(2))
+            out[split][(cam, frame)] = dict(zip(METRICS, map(float, m.groups()[2:])))
+    return out
+
+
+def image_metrics(render, gt, lpips_vgg, lpips_alex):
+    """evaluate.py's per-camera metrics: render [3, H, W] (raw) against gt [3, H, W]."""
+    from utils.image_utils import psnr
+    from utils.loss_utils import ssim
+    r, g = render.unsqueeze(0), gt.unsqueeze(0)
+    s = ssim(r, g)
+    return {'psnr': psnr(r, g).item(), 'ssim': s.item() if isinstance(s, torch.Tensor) else float(s),
+            'lpips_vgg': lpips_vgg(r, g).squeeze().item(), 'lpips_alex': lpips_alex(r, g).squeeze().item()}
+
+
+def match_camera(gt, candidates, tol=1.0 / 255 + 1e-6):
+    """The Stage 1 camera whose saved 8-bit target equals gt [3, H, W] in [0, 1].
+
+    candidates: {camera: uint8 array [H, W, >=3]}. evaluate.py saves (clamp(gt) * 255) cast to
+    uint8, so the same image differs by less than 1/255. Returns the camera or None."""
+    target = gt.detach().clamp(0, 1).permute(1, 2, 0).cpu().numpy()
+    hits = [cam for cam, png in candidates.items()
+            if png.shape[:2] == target.shape[:2] and np.abs(png[..., :3] / 255.0 - target).max() <= tol]
+    return hits[0] if len(hits) == 1 else None
+
+
+def stage1_targets(run, split, frame):
+    """{camera: uint8 target image} that Stage 1's evaluation saved for `frame`."""
+    import imageio.v2 as imageio
+    folder = Path(run) / 'full_reconstruction_evaluation' / 'images' / split
+    out = {}
+    for p in sorted(folder.glob(f'cam_*_frame_{frame:03d}_gt.png')):
+        out[int(p.name.split('_')[1])] = imageio.imread(p)
+    return out
+
+
+def summarise(rows):
+    out = {}
+    for k in METRICS:
+        vals = [r[k] for r in rows if r.get(k) is not None]
+        out[k] = float(np.mean(vals)) if vals else None
+    out['cameras'] = len(rows)
+    return out
+
+
+def load_flow(path, grid, device):
+    """An InitialFlow holding a saved {'u', 'factor'} (as run_chain_outputs writes it)."""
+    from vortex_gaussians.initial_flow import InitialFlow
+    saved = torch.load(path, map_location=device, weights_only=True)
+    flow = InitialFlow(grid, int(saved['factor']), device=device, trainable=False)
+    with torch.no_grad():
+        flow.u.copy_(saved['u'].to(flow.u))
+    return flow
+
+
+def replay_fit(fit, device):
+    """Rebuild a --chain fit's rollout. Returns (setup, full, replay, check)."""
+    from vortex_gaussians.chain import replay_chain
+    from vortex_gaussians.model import VortexFlow
+    from vortex_gaussians.train_vortex import image_observer, load_scalarsyn
+
+    info = json.loads((fit / 'fit.json').read_text())
+    if not info.get('chain'):
+        raise SystemExit(f'{fit} is not a --chain fit')
+    if info.get('forcing', 'splat') != 'splat':
+        raise SystemExit(f'{fit}: only splat forcing can be replayed')
+    if info.get('chain_error'):
+        raise SystemExit(f'{fit}: the chain stopped early ({info["chain_error"]})')
+    baseline = Path(info['baseline'])
+    cfg = json.loads((baseline / 'args.json').read_text())
+    grid_scale = round(int(cfg['Nx']) / int(info['grid'][0]))
+    setup = load_scalarsyn(baseline, None, int(info['start']), int(info['frames']), grid_scale=grid_scale,
+                           rho_scale=info['rho_scale'], split=info.get('split', 'train'),
+                           inflow=bool(info.get('inflow_births')), fill_inflow=bool(info.get('filled_inflow_births')))
+    if list(setup.grid.shape) != list(info['grid']):
+        raise SystemExit(f'{fit}: grid {setup.grid.shape} does not match the fit ({info["grid"]})')
+    full = setup.window
+    flow = VortexFlow(setup.grid, info['boundary'], beta_init=0.0, device=setup.device,
+                      volume_max=info.get('volume_max'), torque_inside_only=info.get('torque_inside_only', False),
+                      stretch_rate_max=info.get('stretch_rate_max'), gamma_clip=info.get('gamma_clip'))
+    first = load_flow(fit / 'initial_flow.pt', setup.grid, setup.device) if (fit / 'initial_flow.pt').exists() else None
+    corrections = {int(p.stem.split('_')[1]): load_flow(p, setup.grid, setup.device)
+                   for p in sorted(fit.glob('correction_*.pt'))}
+    observe = image_observer(setup.cameras, full.appearance, setup.render, setup.to_world)
+    replay = replay_chain(flow, full, setup.dt, observe, info['windows'], first_initial=first,
+                          corrections=corrections, substeps=info['substeps'], max_cfl=info.get('max_cfl'),
+                          max_substeps=info.get('max_substeps', 64), integrator=info.get('integrator', 'midpoint'))
+    saved = torch.load(fit / 'velocity_grids.pt', map_location='cpu', weights_only=True)
+    with torch.no_grad():
+        worst = 0.0
+        for t, v in saved['velocity'].items():
+            v2 = flow.fields(replay['states'][int(t)])['v'].cpu()     # beta does not enter the solve
+            worst = max(worst, float((v2 - v).abs().max() / v.abs().max().clamp_min(1e-12)))
+    return setup, full, replay, {'max_relative_velocity_difference': worst, 'frames': len(saved['velocity'])}
+
+
+def main():
+    import argparse
+
+    from utils.security import harden_runtime
+    harden_runtime()
+
+    p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    p.add_argument('fits', type=Path, nargs='+', help='Stage 2 --chain output dirs')
+    p.add_argument('--tolerance', type=float, default=1e-3,
+                   help='largest relative difference allowed between replayed and saved velocity')
+    p.add_argument('--out', type=Path, default=Path('results/plan3_image_eval.json'))
+    args = p.parse_args()
+    if not torch.cuda.is_available():
+        p.error('The camera renderer requires CUDA')
+
+    from lpipsPyTorch.modules.lpips import LPIPS
+    lpips_vgg = LPIPS(net_type='vgg', version='0.1').cuda().eval()
+    lpips_alex = LPIPS(net_type='alex', version='0.1').cuda().eval()
+
+    results = []
+    for fit in args.fits:
+        info = json.loads((fit / 'fit.json').read_text())
+        baseline = Path(info['baseline'])
+        setup, full, replay, check = replay_fit(fit, 'cuda')
+        print(f"{fit.name}: replay vs saved velocity, max relative difference {check['max_relative_velocity_difference']:.2e}")
+        if not check['max_relative_velocity_difference'] <= args.tolerance:
+            raise SystemExit(f'{fit}: the replay does not reproduce the saved rollout')
+        stage1 = parse_full_reconstruction(baseline / 'full_reconstruction_evaluation' / 'metrics.txt')
+        frames = sorted(replay['states'])
+        rows = {'train': [], 'test': []}
+        unmatched = {'train': 0, 'test': 0}
+        for split in ('train', 'test'):
+            cams = setup.cameras if split == info.get('split', 'train') else setup.load_cameras(frames, split)
+            for t in frames:
+                targets = stage1_targets(baseline, split, t)
+                x = replay['states'][t].x
+                for cam in cams.get(t) or []:
+                    gt = cam.original_image[:3].cuda()
+                    with torch.no_grad():
+                        image = setup.render(cam, full.appearance.view(setup.to_world(x)))
+                        s2 = image_metrics(image, gt, lpips_vgg, lpips_alex)
+                    match = match_camera(gt, targets)
+                    s1 = stage1[split].get((match, t)) if match is not None else None
+                    if s1 is None:
+                        unmatched[split] += 1
+                    rows[split].append({'frame': t, 'stage1_camera': match, 'stage2': s2, 'stage1': s1})
+                print(f"{fit.name} {split} frame {t}: PSNR " + ', '.join(
+                    f"{r['stage2']['psnr']:.2f}" + (f" (S1 {r['stage1']['psnr']:.2f})" if r['stage1'] else '')
+                    for r in rows[split] if r['frame'] == t))
+        windows = [(int(w['start']), int(w['frames'])) for w in info['windows']]
+
+        def means(split, lo=None, hi=None):
+            sel = [r for r in rows[split] if r['stage1'] and (lo is None or lo <= r['frame'] <= hi)]
+            return {'stage2': summarise([r['stage2'] for r in sel]), 'stage1': summarise([r['stage1'] for r in sel])}
+
+        results.append({
+            'fit': str(fit), 'baseline': str(baseline), 'replay': check, 'unmatched': unmatched,
+            'frames': [frames[0], frames[-1]],
+            'mean': {s: means(s) for s in rows},
+            'windows': {s: [{'frames': [a + 1, a + n], **means(s, a + 1, a + n)} for a, n in windows] for s in rows},
+            'per_camera': rows,
+        })
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps({'fits': results}, indent=2) + '\n')
+
+    fmt = lambda v, d=2: '–' if v is None else f'{v:.{d}f}'
+    quad = lambda m: f"{fmt(m['psnr'])} / {fmt(m['ssim'], 4)} / {fmt(m['lpips_vgg'], 4)} / {fmt(m['lpips_alex'], 4)}"
+    lines = ['# Plan 3 image evaluation', '',
+             'evaluate.py metrics (PSNR / SSIM / LPIPS-VGG / LPIPS-Alex) on the cameras both methods were '
+             'scored on, matched by target image. Train views: fitted by both. Test view: held out for '
+             'Stage 2 only (Stage 1 was trained with use_test_in_training=True).', '',
+             '| fit | split | cameras | Stage 2 | Stage 1 | replay max rel. diff | unmatched |', '|' + '---|' * 7]
+    for e in results:
+        for s in ('train', 'test'):
+            m = e['mean'][s]
+            lines.append(f"| {Path(e['fit']).name} | {s} | {m['stage2']['cameras']} | {quad(m['stage2'])} | "
+                         f"{quad(m['stage1'])} | {e['replay']['max_relative_velocity_difference']:.1e} | "
+                         f"{e['unmatched'][s]} |")
+    lines += ['', '## Per window (PSNR / SSIM / LPIPS-VGG / LPIPS-Alex)', '',
+              '| fit | split | frames | Stage 2 | Stage 1 |', '|---|---|---|---|---|']
+    for e in results:
+        for s in ('train', 'test'):
+            for w in e['windows'][s]:
+                lines.append(f"| {Path(e['fit']).name} | {s} | {w['frames'][0]}–{w['frames'][1]} | "
+                             f"{quad(w['stage2'])} | {quad(w['stage1'])} |")
+    md = args.out.with_suffix('.md')
+    md.write_text('\n'.join(lines) + '\n')
+    print('\n'.join(lines))
+    print(f'Wrote {args.out} and {md}')
+
+
+if __name__ == '__main__':
+    main()
