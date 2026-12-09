@@ -104,7 +104,8 @@ def load_flow(path, grid, device):
 
 def replay_fit(fit, device):
     """Rebuild a --chain fit's rollout. Returns (setup, full, replay, check)."""
-    from vortex_gaussians.chain import replay_chain
+    from vortex_gaussians.chain import replay_chain, use_correction
+    from vortex_gaussians.correction import LatticeDFRBF
     from vortex_gaussians.model import VortexFlow
     from vortex_gaussians.train_vortex import image_observer, load_scalarsyn
 
@@ -130,15 +131,23 @@ def replay_fit(fit, device):
     first = load_flow(fit / 'initial_flow.pt', setup.grid, setup.device) if (fit / 'initial_flow.pt').exists() else None
     corrections = {int(p.stem.split('_')[1]): load_flow(p, setup.grid, setup.device)
                    for p in sorted(fit.glob('correction_*.pt'))}
+    vcorr_paths = sorted(fit.glob('velocity_correction_*.pt'))
+    vcorr = {int(p.stem.rsplit('_', 1)[1]): LatticeDFRBF.from_state(
+        torch.load(p, map_location='cpu', weights_only=True), setup.grid, device=setup.device)
+        for p in vcorr_paths} if vcorr_paths else None
+    if info.get('velocity_correction') and not vcorr:
+        raise SystemExit(f'{fit}: fitted with a correction field but no velocity_correction_*.pt saved')
     observe = image_observer(setup.cameras, full.appearance, setup.render, setup.to_world)
     replay = replay_chain(flow, full, setup.dt, observe, info['windows'], first_initial=first,
-                          corrections=corrections, substeps=info['substeps'], max_cfl=info.get('max_cfl'),
+                          corrections=corrections, velocity_corrections=vcorr,
+                          substeps=info['substeps'], max_cfl=info.get('max_cfl'),
                           max_substeps=info.get('max_substeps', 64), integrator=info.get('integrator', 'midpoint'))
     saved = torch.load(fit / 'velocity_grids.pt', map_location='cpu', weights_only=True)
     with torch.no_grad():
         per_frame = {}
         for t, v in sorted(saved['velocity'].items()):
-            v2 = flow.fields(replay['states'][int(t)])['v'].cpu()     # beta does not enter the solve
+            with use_correction(flow, replay['velocity_corrections'].get(int(t), flow.correction)):
+                v2 = flow.fields(replay['states'][int(t)])['v'].cpu()     # beta does not enter the solve
             per_frame[int(t)] = float((v2 - v).abs().max() / v.abs().max().clamp_min(1e-12))
     return setup, full, replay, {'max_relative_velocity_difference': max(per_frame.values()),
                                  'per_frame': per_frame, 'frames': len(per_frame)}

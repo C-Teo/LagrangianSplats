@@ -111,12 +111,18 @@ def stage1_velocity(path, points, device, batch=262144):
         return torch.cat([model(points[i:i + batch].to(device)).cpu() for i in range(0, len(points), batch)])
 
 
-def stage2_frames(saved):
-    """{frame: grid} for a velocity_grids.pt: the rollout states, plus frame 0 (start) if saved."""
-    frames = {int(k): v for k, v in saved['velocity'].items()}
-    if 'initial_velocity' in saved:
+def stage2_frames(saved, part='total'):
+    """{frame: grid} for a velocity_grids.pt: the rollout states, plus frame 0 (start) if saved.
+    part='vortex': the vortex velocity alone (without the correction field v_corr), saved by
+    fits with --vcorr-kernels."""
+    key, first = {'total': ('velocity', 'initial_velocity'),
+                  'vortex': ('velocity_vortex', 'initial_velocity_vortex')}[part]
+    if key not in saved:
+        raise KeyError(f'No {key!r} in the saved grids (part={part!r} needs a fit with a correction field)')
+    frames = {int(k): v for k, v in saved[key].items()}
+    if first in saved:
         start = min(frames) - 1
-        frames.setdefault(start, saved['initial_velocity'])
+        frames.setdefault(start, saved[first])
     return dict(sorted(frames.items()))
 
 
@@ -162,6 +168,9 @@ def main():
     p.add_argument('--stage1', type=Path, nargs='*', default=[], help='extra Stage 1 runs to score alone')
     p.add_argument('--frames', type=int, nargs=2, default=None, metavar=('FIRST', 'LAST'),
                    help='inclusive frame range (default: 0..frame_num-2, as visualize.py)')
+    p.add_argument('--part', choices=('total', 'vortex'), default='total',
+                   help='Stage 2 velocity to score: the total, or the vortex part alone (fits with a '
+                        'correction field v_corr)')
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--out', type=Path, default=Path('results/plan3_velocity_eval.json'))
     args = p.parse_args()
@@ -217,7 +226,7 @@ def main():
     results = []
     for fit, info in fits:
         saved = torch.load(fit / 'velocity_grids.pt', map_location='cpu', weights_only=True)
-        grids = stage2_frames(saved)
+        grids = stage2_frames(saved, args.part)
         base = stage1[str(Path(info['baseline']))]
         s1_rows = {r['frame']: r for r in base['per_frame']}
         per_frame = []
@@ -243,12 +252,14 @@ def main():
         })
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {'grid': lengths, 'frames': [first, last], 'stage1': stage1, 'fits': results}
+    payload = {'grid': lengths, 'frames': [first, last], 'stage2_part': args.part, 'stage1': stage1,
+               'fits': results}
     args.out.write_text(json.dumps(payload, indent=2, allow_nan=True) + '\n')
 
     fmt = lambda v, d=5: '–' if v is None else f'{v:.{d}f}'
     lines = ['# Plan 3 velocity evaluation', '',
-             f'visualize.py metrics at full resolution {lengths}, GT density > 0, frames {first}–{last}.', '',
+             f'visualize.py metrics at full resolution {lengths}, GT density > 0, frames {first}–{last}'
+             + ('; Stage 2 = vortex part alone (without v_corr).' if args.part == 'vortex' else '.'), '',
              '## Stage 1 runs (check against metrics.txt)', '',
              '| run | vel MSE | cosine | vor MSE | div | metrics.txt MSE / cos | reproduced |', '|' + '---|' * 7]
     for run, s in stage1.items():

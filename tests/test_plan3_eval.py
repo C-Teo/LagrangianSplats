@@ -104,6 +104,20 @@ def test_stage2_frames_adds_start():
     assert list(stage2_frames({'velocity': v})) == [1, 2]
 
 
+def test_stage2_frames_vortex_part():
+    """Fits with a correction field also save the vortex velocity alone; part='vortex' scores it."""
+    total = {1: torch.ones(2, 2, 2, 3), 2: torch.ones(2, 2, 2, 3)}
+    vortex = {1: torch.full((2, 2, 2, 3), 0.5), 2: torch.full((2, 2, 2, 3), 0.5)}
+    saved = {'velocity': total, 'initial_velocity': torch.zeros(2, 2, 2, 3),
+             'velocity_vortex': vortex, 'initial_velocity_vortex': torch.full((2, 2, 2, 3), -1.0)}
+    frames = stage2_frames(saved, 'vortex')
+    assert list(frames) == [0, 1, 2]
+    assert float(frames[0].mean()) == -1.0 and float(frames[2].mean()) == 0.5
+    assert float(stage2_frames(saved)[2].mean()) == 1.0
+    with pytest.raises(KeyError):
+        stage2_frames({'velocity': total}, 'vortex')
+
+
 def test_read_metrics_txt_and_reproduces(tmp_path):
     p = tmp_path / 'metrics.txt'
     p.write_text('PSNR 30\n=== Velocity Field Evaluation Metrics ===\n'
