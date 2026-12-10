@@ -75,6 +75,17 @@ class Appearance:
         return RenderGaussians(xyz, self, len(xyz))
 
 
+def appearance_at(appearance, frame) -> Appearance:
+    """The Appearance to render at `frame`: appearance.at(frame) for a time-varying one
+    (vortex_gaussians/appearance_drift.py), else the appearance itself."""
+    return appearance.at(frame) if hasattr(appearance, 'at') else appearance
+
+
+def trainable_appearance(appearance) -> list:
+    """The trainable parameters of a time-varying appearance (none for a fixed one)."""
+    return list(appearance.trainable()) if hasattr(appearance, 'trainable') else []
+
+
 class RenderGaussians:
     """What gaussian_renderer.render reads from a GaussianModel on its coarse path."""
     scaling_activation = staticmethod(torch.exp)
@@ -178,23 +189,30 @@ def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_
     """observe(frame, centres, need_grad) -> (summed L1 over the frame's cameras, d loss / d centres).
 
     render(camera, gaussians) returns [3, H, W]; camera.original_image holds the target RGB.
-    to_world maps solver centres to renderer world coordinates (differentiably)."""
+    to_world maps solver centres to renderer world coordinates (differentiably).
+
+    appearance may be time-varying (an AppearanceDrift, rendered with at(frame)); with
+    need_grad its trainable parameters get the frame's image-loss gradient added to .grad."""
     def observe(frame, centres, need_grad):
         cams = cameras.get(frame) or []
         if not cams:
             raise ValueError(f'No cameras for frame {frame}')
+        extra = trainable_appearance(appearance) if need_grad else []
         total, grad = 0.0, None
         for cam in cams:
             c = centres.detach().requires_grad_(need_grad)
             with torch.set_grad_enabled(need_grad):
-                image = render(cam, appearance.view(to_world(c)))
+                image = render(cam, appearance_at(appearance, frame).view(to_world(c)))
                 target = cam.original_image[:3].to(image)
                 if target.shape != image.shape:
                     raise ValueError(f'Target {tuple(target.shape)} vs render {tuple(image.shape)}')
                 loss = F.l1_loss(image, target)
             if need_grad:
-                (g,) = torch.autograd.grad(loss, c)
+                g, *rest = torch.autograd.grad(loss, [c, *extra], allow_unused=True)
                 grad = g if grad is None else grad + g
+                for p, q in zip(extra, rest):
+                    if q is not None:
+                        p.grad = q.detach() if p.grad is None else p.grad + q.detach()
             total += float(loss.detach())
         return total, grad
     return observe
@@ -369,7 +387,8 @@ def trainable_inflow(flow):
 def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=None, initial_lr: float = 0.01,
                initial_decay: float = 0.0, train_beta: bool = True, beta_prior=None, beta_prior_weight: float = 0.0,
                beta_range=None, correction_lr: float = 1e-3, correction_weight: float = 0.0,
-               inflow_lr: float = 0.01, log=None, **kwargs):
+               inflow_lr: float = 0.01, appearance_drift=None, drift_lr: float = 1e-3, drift_weight: float = 0.0,
+               log=None, **kwargs):
     """Adam on beta and/or the initial flow (item D). Returns (history, final record).
 
     initial: optional InitialFlow; each epoch the window's initial circulation is initial(x_0),
@@ -387,7 +406,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
     (Plan 2's lambda_c * mean |v_corr|^2) added to the image loss.
 
     A trainable flow.inflow_source (InflowJet) has its strength trained with Adam at inflow_lr,
-    in windows that have inflow groups (elsewhere it gets no gradient and is left as it is)."""
+    in windows that have inflow groups (elsewhere it gets no gradient and is left as it is).
+
+    appearance_drift: an AppearanceDrift that the observer renders with (the same object); its
+    trainable segment is trained with Adam at drift_lr and drift_weight * penalty() (mean squared
+    rate over the Gaussians alive in the segment) added to the image loss."""
     # flow.beta is raw_beta * BETA_SCALE in the parameter's dtype: a beta clamped to a bound in an
     # earlier window can read back a rounding error outside it (float32: 0.005 -> 0.004999999888).
     check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range,
@@ -412,6 +435,14 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
         if not (math.isfinite(inflow_lr) and inflow_lr > 0):
             raise ValueError('The inflow learning rate must be positive')
         params.append({'params': [q for q in jet.parameters() if q.requires_grad], 'lr': inflow_lr})
+    drift = None
+    if appearance_drift is not None and appearance_drift.trainable():
+        if not (math.isfinite(drift_lr) and drift_lr > 0):
+            raise ValueError('The appearance drift learning rate must be positive')
+        if not (math.isfinite(drift_weight) and drift_weight >= 0):
+            raise ValueError('The appearance drift weight must be finite and non-negative')
+        drift = appearance_drift
+        params.append({'params': drift.trainable(), 'lr': drift_lr})
     if not params:
         raise ValueError('Nothing to train')
     optimizer = torch.optim.Adam(params)
@@ -458,6 +489,15 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
             if grad is None or not torch.isfinite(grad).all():
                 raise RuntimeError(f'Missing or non-finite inflow-source gradient at epoch {epoch}')
             entry.update(inflow_strength=float(jet.strength.detach()), inflow_gradient=float(grad))
+        if drift is not None:
+            penalty = drift.penalty()
+            if drift_weight:
+                (drift_weight * penalty).backward()
+            grads = [q.grad for q in drift.trainable()]
+            if any(g is None or not torch.isfinite(g).all() for g in grads):
+                raise RuntimeError(f'Missing or non-finite appearance-drift gradient at epoch {epoch}')
+            entry.update(drift_penalty=float(penalty.detach()), drift_rms=float(penalty.detach().sqrt()),
+                         drift_gradient_norm=float(torch.cat([g.flatten() for g in grads]).norm()))
         history.append(entry)
         if log:
             log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
@@ -466,6 +506,7 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 + (f"  |u| rms {entry['u_rms']:.4f}  |du| {entry['initial_gradient_norm']:.3e}" if learn_initial else '')
                 + (f"  |v_corr| rms {entry['correction_rms']:.4f}" if vcorr is not None else '')
                 + (f"  jet {entry['inflow_strength']:.4f} ({entry['inflow_gradient']:+.2e})" if jet is not None else '')
+                + (f"  drift rms {entry['drift_rms']:.4f}" if drift is not None else '')
                 + f"  cfl {entry['max_cfl']:.2f}")
         optimizer.step()
         if beta_range is not None:
@@ -503,7 +544,7 @@ def image_scores(positions: dict[int, torch.Tensor], cameras: dict[int, list], a
         for frame, x in positions.items():
             l1, psnr = [], []
             for cam in cameras.get(frame) or []:
-                image = render(cam, appearance.view(to_world(x))).clamp(0, 1)
+                image = render(cam, appearance_at(appearance, frame).view(to_world(x))).clamp(0, 1)
                 target = cam.original_image[:3].to(image).clamp(0, 1)
                 l1.append(float((image - target).abs().mean()))
                 psnr.append(float(-10 * torch.log10((image - target).square().mean().clamp_min(1e-10))))
@@ -700,17 +741,21 @@ def finish_jet_report(jet_report: dict, jet, full: Window, dt: float):
 
 
 def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb, *, make_vcorr=None,
-                      vcorr_kw=None):
+                      vcorr_kw=None, appearance=None):
     """--chain: fit start..start+frames window by window (vortex_gaussians/chain.py) and write
     the same outputs as a single-window fit (fit.json, velocity_grids.pt with every frame
     fitted, renders), plus image scores on both camera splits for every frame and the learned
     initial flow / per-window corrections, and with make_vcorr each window's correction field
-    v_corr (velocity_correction_XXX.pt; velocity_grids.pt then also holds the vortex part alone)."""
+    v_corr (velocity_correction_XXX.pt; velocity_grids.pt then also holds the vortex part alone).
+    appearance: what `observe` renders with (default full.appearance); an AppearanceDrift gets
+    one segment per window and is saved to appearance_drift.pt."""
     import json
 
     from .chain import fit_chain, use_correction
     from .initial_flow import InitialFlow
     grid, render, to_world, cameras = setup.grid, setup.render, setup.to_world, setup.cameras
+    appearance = full.appearance if appearance is None else appearance
+    drift = appearance if hasattr(appearance, 'add_segment') else None
     make = (lambda: InitialFlow(grid, args.initial_factor, device=setup.device)) \
         if args.chain_correction == 'learn' else None
     if torch.cuda.is_available():
@@ -719,7 +764,7 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
                     first_initial=initial, correction=args.chain_correction, make_correction=make,
                     train_beta=not args.fix_beta, initial_lr=args.initial_lr, initial_decay=args.initial_decay,
                     beta_prior=args.beta_prior, beta_prior_weight=args.beta_prior_weight,
-                    beta_range=args.beta_range, make_velocity_correction=make_vcorr, log=print,
+                    beta_range=args.beta_range, make_velocity_correction=make_vcorr, appearance_drift=drift, log=print,
                     **(vcorr_kw or {}), **kw)
     windows = []
     for w in out['windows']:
@@ -730,6 +775,9 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
         if w.get('velocity_correction') is not None:
             torch.save(w['velocity_correction'].state(), args.out / f"velocity_correction_{w['start']:03d}.pt")
         windows.append({k: v for k, v in w.items() if k not in ('initial', 'velocity_correction')})
+    if drift is not None:
+        torch.save(drift.state(), args.out / 'appearance_drift.pt')
+        report['appearance_drift']['segments'] = drift.summary()
     frames = sorted(out['states'])
     report.update(chain=args.chain, chain_correction=args.chain_correction, windows=windows,
                   chain_error=out['error'], rollout=out['records'],
@@ -758,7 +806,7 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
             other = 'test' if args.split == 'train' else 'train'
             splits = {args.split: cameras, other: setup.load_cameras(frames, other, args.max_cameras)}
             positions = {t: out['states'][t].x for t in frames}
-            report['images'] = {split: image_scores(positions, cams, full.appearance, render, to_world)
+            report['images'] = {split: image_scores(positions, cams, appearance, render, to_world)
                                 for split, cams in splits.items()}
             for split, sc in report['images'].items():
                 for w in windows:
@@ -768,7 +816,8 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
                               f"{sum(sc[t]['psnr'] for t in seg) / len(seg):.2f} dB (beta {w['beta']:.5f})")
             for t in sorted({frames[0], *[w['start'] + w['frames'] for w in windows]} & set(frames)):
                 cam = cameras[t][0]
-                save_rgb(render(cam, full.appearance.view(to_world(out['states'][t].x))), args.out / f'rendered_{t:03d}.png')
+                save_rgb(render(cam, appearance_at(appearance, t).view(to_world(out['states'][t].x))),
+                         args.out / f'rendered_{t:03d}.png')
                 save_rgb(cam.original_image[:3], args.out / f'observed_{t:03d}.png')
     if flow.inflow_source is not None:
         finish_jet_report(report['inflow_jet'], flow.inflow_source, full, setup.dt)
@@ -862,6 +911,11 @@ def main():
     p.add_argument('--inflow-jet-lr', type=float, default=0.01, help='Adam step on the jet strength')
     p.add_argument('--inflow-jet-width', type=float, help='Jet edge width (default: one grid spacing)')
     p.add_argument('--fix-inflow-jet', action='store_true', help='Keep the jet strength at --inflow-jet')
+    p.add_argument('--appearance-drift', type=float, metavar='WEIGHT',
+                   help='Time-varying appearance: each Gaussian\'s opacity and scale drift linearly in time, '
+                        'one set of rates per window (vortex_gaussians/appearance_drift.py); WEIGHT multiplies '
+                        'the mean squared rate in the loss. Rendering only: the dynamics are unchanged')
+    p.add_argument('--appearance-drift-lr', type=float, default=1e-3, help='Adam step on the drift rates')
     p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
@@ -877,8 +931,13 @@ def main():
     if not all(map(math.isfinite, (args.lr, args.beta, args.rho_scale))) or min(args.lr, args.rho_scale) <= 0:
         p.error('Use finite coefficients with positive learning rate and density scale')
     jet_trains = args.inflow_jet is not None and not args.fix_inflow_jet
-    if args.fix_beta and not (args.learn_initial or jet_trains):
-        p.error('--fix-beta needs --learn-initial or a trainable --inflow-jet (nothing else to train)')
+    if args.fix_beta and not (args.learn_initial or jet_trains or args.appearance_drift is not None):
+        p.error('--fix-beta needs --learn-initial, a trainable --inflow-jet or --appearance-drift '
+                '(nothing else to train)')
+    if args.appearance_drift is not None and not (
+            math.isfinite(args.appearance_drift) and args.appearance_drift >= 0
+            and math.isfinite(args.appearance_drift_lr) and args.appearance_drift_lr > 0):
+        p.error('Need a nonnegative --appearance-drift and a positive --appearance-drift-lr')
     if args.inflow_jet is not None:
         if args.no_inflow:
             p.error('--inflow-jet needs inflow (drop --no-inflow)')
@@ -939,7 +998,15 @@ def main():
     window = full.truncate(args.frames)          # the fitted part; full adds the predicted frames
     inflow = window.inflow
     missing = [b for b in setup.missing_inflow if b <= args.start + args.frames]
-    observe = image_observer(cameras, full.appearance, render, to_world)
+    appearance, drift_kw, drift_report = full.appearance, {}, None
+    if args.appearance_drift is not None:
+        from .appearance_drift import AppearanceDrift
+        appearance = AppearanceDrift.for_window(full)
+        drift_kw = {'drift_lr': args.appearance_drift_lr, 'drift_weight': args.appearance_drift}
+        drift_report = {'weight': args.appearance_drift, 'lr': args.appearance_drift_lr}
+        print(f'appearance drift: opacity and scale rates per window, lr {args.appearance_drift_lr:g}, '
+              f'weight {args.appearance_drift:g}')
+    observe = image_observer(cameras, appearance, render, to_world)
     flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device,
                       volumes_from_state=args.forcing == 'gt', volume_max=args.volume_max,
                       torque_inside_only=args.torque_inside_only, stretch_rate_max=args.stretch_rate_max,
@@ -994,6 +1061,7 @@ def main():
               'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
               'beta_range': args.beta_range,
               'forcing': args.forcing, 'velocity_correction': vcorr_report, 'inflow_jet': jet_report,
+              'appearance_drift': drift_report,
               'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fd_check:
@@ -1013,15 +1081,22 @@ def main():
             print('scan: every beta diverged')
     if args.chain is not None:
         return run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb,
-                                 make_vcorr=make_vcorr, vcorr_kw={**vcorr_kw, **jet_kw})
+                                 make_vcorr=make_vcorr, vcorr_kw={**vcorr_kw, **jet_kw, **drift_kw},
+                                 appearance=appearance)
+    if drift_report is not None:                 # one segment over the fitted frames; held after them
+        appearance.add_segment(args.start, args.start + args.frames)
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_window(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, initial=initial,
                                 initial_lr=args.initial_lr, initial_decay=args.initial_decay,
                                 train_beta=not args.fix_beta, beta_prior=args.beta_prior,
                                 beta_prior_weight=args.beta_prior_weight, beta_range=args.beta_range,
-                                log=print, **vcorr_kw, **jet_kw, **kw)
+                                appearance_drift=appearance if drift_report is not None else None,
+                                log=print, **vcorr_kw, **jet_kw, **drift_kw, **kw)
     if flow.inflow_source is not None:
         finish_jet_report(report['inflow_jet'], flow.inflow_source, full, dt)
+    if drift_report is not None:
+        torch.save(appearance.state(), args.out / 'appearance_drift.pt')
+        drift_report['segments'] = appearance.summary()
     if flow.correction is not None:              # the fitted v_corr (also used for predicted frames)
         torch.save(flow.correction.state(), args.out / 'velocity_correction.pt')
     if initial is not None:                      # roll out and report with the learned initial flow
@@ -1054,7 +1129,7 @@ def main():
         shown = [full.start + 1, fit_end] + ([frames[-1]] if frames[-1] > fit_end else [])
         for t in shown:
             s, cam = states[t - full.start - 1], cameras[t][0]
-            save_rgb(render(cam, full.appearance.view(to_world(s.x))), args.out / f'rendered_{t:03d}.png')
+            save_rgb(render(cam, appearance_at(appearance, t).view(to_world(s.x))), args.out / f'rendered_{t:03d}.png')
             save_rgb(cam.original_image[:3], args.out / f'observed_{t:03d}.png')
         if args.predict:
             other = 'test' if args.split == 'train' else 'train'
@@ -1062,8 +1137,8 @@ def main():
             rolled = {t: s.x for t, s in zip(frames, states)}
             frozen = frozen_positions(full, args.frames, states[args.frames - 1].x)
             report['prediction'] = {split: {
-                'rollout': image_scores(rolled, cams, full.appearance, render, to_world),
-                'frozen': image_scores(frozen, cams, full.appearance, render, to_world),
+                'rollout': image_scores(rolled, cams, appearance, render, to_world),
+                'frozen': image_scores(frozen, cams, appearance, render, to_world),
             } for split, cams in splits.items()}
             for split, sc in report['prediction'].items():
                 pred = [t for t in frames if t > fit_end]

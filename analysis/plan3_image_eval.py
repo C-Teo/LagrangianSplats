@@ -8,9 +8,10 @@ against cam.original_image; the per-camera scores are in full_reconstruction_eva
 This script does the same for a Stage 2 --chain fit:
   1. replays the fitted rollout (vortex_gaussians.chain.replay_chain) from what the fit saved:
      initial_flow.pt, correction_XXX.pt, velocity_correction_XXX.pt, each window's beta and
-     (with an inflow source) jet strength in fit.json, and checks the
+     (with an inflow source) jet strength in fit.json, and (with a time-varying appearance)
+     appearance_drift.pt, and checks the
      replayed velocity against the saved velocity_grids.pt;
-  2. renders every train and test camera of each frame with Stage 2's particles and scores it with
+  2. renders every train and test camera of each frame with Stage 2's particles (and appearance) and scores it with
      the same metric calls as evaluate.py (no clamping, same LPIPS models);
   3. matches each camera to the one Stage 1 scored by comparing the target image with Stage 1's
      saved images/<split>/cam_XXX_frame_YYY_gt.png, and pairs the scores.
@@ -104,7 +105,8 @@ def load_flow(path, grid, device):
 
 
 def replay_fit(fit, device):
-    """Rebuild a --chain fit's rollout. Returns (setup, full, replay, check)."""
+    """Rebuild a --chain fit's rollout. Returns (setup, full, replay, check, appearance), where
+    appearance is what the fit rendered with: full.appearance, or the saved AppearanceDrift."""
     from vortex_gaussians.chain import replay_chain, use_correction
     from vortex_gaussians.correction import LatticeDFRBF
     from vortex_gaussians.model import VortexFlow
@@ -141,7 +143,18 @@ def replay_fit(fit, device):
         for p in vcorr_paths} if vcorr_paths else None
     if info.get('velocity_correction') and not vcorr:
         raise SystemExit(f'{fit}: fitted with a correction field but no velocity_correction_*.pt saved')
-    observe = image_observer(setup.cameras, full.appearance, setup.render, setup.to_world)
+    appearance = full.appearance
+    if info.get('appearance_drift'):
+        from vortex_gaussians.appearance_drift import AppearanceDrift
+        path = fit / 'appearance_drift.pt'
+        if not path.exists():
+            raise SystemExit(f'{fit}: fitted with an appearance drift but no appearance_drift.pt saved')
+        appearance = AppearanceDrift.from_state(torch.load(path, map_location='cpu', weights_only=True),
+                                                full.appearance)
+        if [tuple(sg) for sg in appearance.segments] != [(int(w['start']), int(w['start']) + int(w['frames']))
+                                                         for w in info['windows']]:
+            raise SystemExit(f'{fit}: the saved drift segments do not match the windows')
+    observe = image_observer(setup.cameras, appearance, setup.render, setup.to_world)
     replay = replay_chain(flow, full, setup.dt, observe, info['windows'], first_initial=first,
                           corrections=corrections, velocity_corrections=vcorr,
                           substeps=info['substeps'], max_cfl=info.get('max_cfl'),
@@ -154,7 +167,7 @@ def replay_fit(fit, device):
                 v2 = flow.fields(replay['states'][int(t)])['v'].cpu()     # beta does not enter the solve
             per_frame[int(t)] = float((v2 - v).abs().max() / v.abs().max().clamp_min(1e-12))
     return setup, full, replay, {'max_relative_velocity_difference': max(per_frame.values()),
-                                 'per_frame': per_frame, 'frames': len(per_frame)}
+                                 'per_frame': per_frame, 'frames': len(per_frame)}, appearance
 
 
 def main():
@@ -174,6 +187,7 @@ def main():
         p.error('The camera renderer requires CUDA')
 
     from lpipsPyTorch.modules.lpips import LPIPS
+    from vortex_gaussians.train_vortex import appearance_at
     lpips_vgg = LPIPS(net_type='vgg', version='0.1').cuda().eval()
     lpips_alex = LPIPS(net_type='alex', version='0.1').cuda().eval()
 
@@ -181,7 +195,7 @@ def main():
     for fit in args.fits:
         info = json.loads((fit / 'fit.json').read_text())
         baseline = Path(info['baseline'])
-        setup, full, replay, check = replay_fit(fit, 'cuda')
+        setup, full, replay, check, appearance = replay_fit(fit, 'cuda')
         print(f"{fit.name}: replay vs saved velocity, max relative difference {check['max_relative_velocity_difference']:.2e}")
         print('  per frame: ' + ' '.join(f"{t}:{d:.1e}" for t, d in check['per_frame'].items()))
         if not check['max_relative_velocity_difference'] <= args.tolerance:
@@ -198,7 +212,7 @@ def main():
                 for cam in cams.get(t) or []:
                     gt = cam.original_image[:3].cuda()
                     with torch.no_grad():
-                        image = setup.render(cam, full.appearance.view(setup.to_world(x)))
+                        image = setup.render(cam, appearance_at(appearance, t).view(setup.to_world(x)))
                         s2 = image_metrics(image, gt, lpips_vgg, lpips_alex)
                     match = match_camera(gt, targets)
                     s1 = stage1[split].get((match, t)) if match is not None else None

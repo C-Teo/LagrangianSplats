@@ -18,7 +18,11 @@ circulation correction above, which only changes the carried initial state.
 
 beta is global: the flow keeps its value from one window to the next and each window continues
 fitting it (unless train_beta is False). So does an inflow source's strength (flow.inflow_source,
-an InflowJet); each window entry records the value after its fit. Inflow groups enter in the window that contains their
+an InflowJet); each window entry records the value after its fit.
+
+Time-varying appearance (appearance_drift, an AppearanceDrift the observer renders with): each
+window adds a drift segment over its own frames, fitted with that window; earlier segments stay
+as fitted, so later windows render the earlier frames unchanged. Inflow groups enter in the window that contains their
 birth frame, in birth order, so the carried state lines up with the full window's appearance.
 """
 
@@ -91,7 +95,7 @@ def use_correction(flow, module):
 
 def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epochs: int, lr: float,
               first_initial=None, correction: str = 'learn', make_correction=None, train_beta: bool = True,
-              make_velocity_correction=None, log=None, **kwargs):
+              make_velocity_correction=None, appearance_drift=None, log=None, **kwargs):
     """Fit start..start+frames of `full` window by window. Returns a dict with
 
       windows    per window: start, frames, history, final, beta after the fit, and (when an
@@ -109,6 +113,8 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
     make_velocity_correction: optional factory of a fresh v_corr per window (see the module
     doc); each window's module is in windows[k]['velocity_correction']. flow.correction is
     left at the last window's.
+    appearance_drift: optional AppearanceDrift (the observer's appearance) with no segments yet;
+    each window adds one (see the module doc) and records its summary in windows[k]['appearance_drift'].
     kwargs go to fit_window (initial_lr, initial_decay, beta_prior, beta_range, substeps, ...)."""
     if window_frames < 1:
         raise ValueError('window_frames must be positive')
@@ -116,6 +122,8 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         raise ValueError(f'Unknown correction {correction!r}')
     if correction == 'learn' and make_correction is None:
         raise ValueError("correction='learn' needs make_correction")
+    if appearance_drift is not None and appearance_drift.segments:
+        raise ValueError('appearance_drift must start without segments')
     rollout_kw = {k: v for k, v in kwargs.items()
                   if k in ('substeps', 'integrator', 'forcing', 'max_cfl', 'max_substeps')}
     out = {'windows': [], 'records': [], 'states': {}, 'initial': None, 'error': None,
@@ -129,8 +137,10 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         vcorr = make_velocity_correction() if make_velocity_correction is not None else None
         if make_velocity_correction is not None:
             flow.correction = vcorr
+        if appearance_drift is not None:
+            appearance_drift.add_segment(start, start + window.frames)
         jet = getattr(flow, 'inflow_source', None)
-        trains = (train_beta or (initial is not None and initial.u.requires_grad)
+        trains = (train_beta or appearance_drift is not None or (initial is not None and initial.u.requires_grad)
                   or (vcorr is not None and any(q.requires_grad for q in vcorr.parameters()))
                   or (jet is not None and bool(window.inflow) and any(q.requires_grad for q in jet.parameters())))
         entry = {'start': start, 'frames': window.frames, 'beta_before': flow.beta.item()}
@@ -140,7 +150,8 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         try:
             if trains and epochs > 0:
                 history, final = fit_window(flow, window, dt, observe, epochs=epochs, lr=lr, initial=initial,
-                                            train_beta=train_beta, log=log, **kwargs)
+                                            train_beta=train_beta, appearance_drift=appearance_drift, log=log,
+                                            **kwargs)
                 entry.update(history=history, final=final)
             if initial is not None:
                 with torch.no_grad():
@@ -163,6 +174,8 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         entry['beta'] = flow.beta.item()
         if jet is not None:
             entry['inflow_strength'] = float(jet.strength.detach())
+        if appearance_drift is not None:
+            entry['appearance_drift'] = appearance_drift.summary()[-1]
         entry['loss'] = sum(r['image_l1'] for r in records)
         out['windows'].append(entry)
         out['records'] += records
@@ -183,6 +196,8 @@ def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initi
     Returns {'states': {frame: state}, 'initial': state at the first frame, 'records',
     'velocity_corrections': {frame: module}}; the
     rollout is the one fit_chain ran after each window's fit, so it reproduces fit_chain's states.
+    A fitted appearance drift needs no replay: it changes no dynamics, and an observer built with
+    the saved drift (AppearanceDrift.from_state) renders every frame as the fit did.
     kwargs: rollout options (substeps, integrator, forcing, max_cfl, max_substeps)."""
     rollout_kw = {k: v for k, v in kwargs.items()
                   if k in ('substeps', 'integrator', 'forcing', 'max_cfl', 'max_substeps')}
