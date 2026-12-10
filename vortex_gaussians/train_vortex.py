@@ -706,20 +706,21 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
         with torch.no_grad():
             vcorr_at = out['velocity_corrections']
 
-            def fields_at(t, state):                 # each frame with its own window's v_corr
+            def velocities_at(t, state):             # each frame with its own window's v_corr
                 with use_correction(flow, vcorr_at.get(t, flow.correction)):
-                    return flow.fields(state)
+                    f = flow.fields(state)           # only the velocities leave the GPU: the full
+                    return f['v'].cpu(), f['v_vortex'].cpu()   # field set per frame does not fit at grid scale 1
 
-            fields = {t: fields_at(t, out['states'][t]) for t in frames}
-            first = fields_at(args.start, out['initial'])
+            per_frame = {t: velocities_at(t, out['states'][t]) for t in frames}
+            first = velocities_at(args.start, out['initial'])
             saved = {'grid_shape': grid.shape, 'h': grid.h, 'origin': setup.origin,
-                     'velocity': {t: f['v'].cpu() for t, f in fields.items()},
+                     'velocity': {t: v for t, (v, _) in per_frame.items()},
                      'fit_frames': len(frames), 'windows': [(w['start'], w['frames']) for w in windows],
-                     'initial_velocity': first['v'].cpu()}
+                     'initial_velocity': first[0]}
             if make_vcorr is not None:
-                saved.update(velocity_vortex={t: f['v_vortex'].cpu() for t, f in fields.items()},
-                             initial_velocity_vortex=first['v_vortex'].cpu())
-            del fields, first
+                saved.update(velocity_vortex={t: vv for t, (_, vv) in per_frame.items()},
+                             initial_velocity_vortex=first[1])
+            del per_frame, first
             torch.save(saved, args.out / 'velocity_grids.pt')
             other = 'test' if args.split == 'train' else 'train'
             splits = {args.split: cameras, other: setup.load_cameras(frames, other, args.max_cameras)}
