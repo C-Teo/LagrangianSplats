@@ -252,7 +252,7 @@ def window_loss(flow, window: Window, dt: float, observe: Observe, *, backward: 
                 if not math.isfinite(info['max_gamma']) or not torch.isfinite(state.x).all():
                     raise RuntimeError(f'Non-finite state while stepping to frame {frame}')
             if frame in window.inflow:
-                state = state.append(window.inflow[frame])
+                state = state.append(flow.born(window.inflow[frame]))
             loss, g = observe(frame, state.x, backward)
             if not math.isfinite(loss):
                 raise RuntimeError(f'Non-finite image loss at frame {frame}')
@@ -358,9 +358,18 @@ def trainable_correction(flow):
     return c
 
 
+def trainable_inflow(flow):
+    """flow.inflow_source if its strength is trainable (InflowJet), else None."""
+    s = getattr(flow, 'inflow_source', None)
+    if s is None or not any(q.requires_grad for q in s.parameters()):
+        return None
+    return s
+
+
 def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=None, initial_lr: float = 0.01,
                initial_decay: float = 0.0, train_beta: bool = True, beta_prior=None, beta_prior_weight: float = 0.0,
-               beta_range=None, correction_lr: float = 1e-3, correction_weight: float = 0.0, log=None, **kwargs):
+               beta_range=None, correction_lr: float = 1e-3, correction_weight: float = 0.0,
+               inflow_lr: float = 0.01, log=None, **kwargs):
     """Adam on beta and/or the initial flow (item D). Returns (history, final record).
 
     initial: optional InitialFlow; each epoch the window's initial circulation is initial(x_0),
@@ -375,7 +384,10 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
 
     A trainable flow.correction with a penalty() (the correction field v_corr, e.g.
     LatticeDFRBF) is trained too, with Adam at correction_lr and correction_weight * penalty()
-    (Plan 2's lambda_c * mean |v_corr|^2) added to the image loss."""
+    (Plan 2's lambda_c * mean |v_corr|^2) added to the image loss.
+
+    A trainable flow.inflow_source (InflowJet) has its strength trained with Adam at inflow_lr,
+    in windows that have inflow groups (elsewhere it gets no gradient and is left as it is)."""
     # flow.beta is raw_beta * BETA_SCALE in the parameter's dtype: a beta clamped to a bound in an
     # earlier window can read back a rounding error outside it (float32: 0.005 -> 0.004999999888).
     check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range,
@@ -395,6 +407,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
         if not (math.isfinite(correction_weight) and correction_weight >= 0):
             raise ValueError('The correction weight must be finite and non-negative')
         params.append({'params': [q for q in vcorr.parameters() if q.requires_grad], 'lr': correction_lr})
+    jet = trainable_inflow(flow) if window.inflow else None
+    if jet is not None:
+        if not (math.isfinite(inflow_lr) and inflow_lr > 0):
+            raise ValueError('The inflow learning rate must be positive')
+        params.append({'params': [q for q in jet.parameters() if q.requires_grad], 'lr': inflow_lr})
     if not params:
         raise ValueError('Nothing to train')
     optimizer = torch.optim.Adam(params)
@@ -436,6 +453,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 raise RuntimeError(f'Missing or non-finite correction-field gradient at epoch {epoch}')
             entry.update(correction_penalty=float(penalty.detach()), correction_rms=float(penalty.detach().sqrt()),
                          correction_gradient_norm=float(torch.cat([g.flatten() for g in grads]).norm()))
+        if jet is not None:
+            grad = jet.strength.grad
+            if grad is None or not torch.isfinite(grad).all():
+                raise RuntimeError(f'Missing or non-finite inflow-source gradient at epoch {epoch}')
+            entry.update(inflow_strength=float(jet.strength.detach()), inflow_gradient=float(grad))
         history.append(entry)
         if log:
             log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
@@ -443,6 +465,7 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 + (f"  prior {entry['beta_penalty']:.3e}" if 'beta_penalty' in entry else '')
                 + (f"  |u| rms {entry['u_rms']:.4f}  |du| {entry['initial_gradient_norm']:.3e}" if learn_initial else '')
                 + (f"  |v_corr| rms {entry['correction_rms']:.4f}" if vcorr is not None else '')
+                + (f"  jet {entry['inflow_strength']:.4f} ({entry['inflow_gradient']:+.2e})" if jet is not None else '')
                 + f"  cfl {entry['max_cfl']:.2f}")
         optimizer.step()
         if beta_range is not None:
@@ -451,7 +474,10 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
     kwargs.pop('checkpoint', None)
     with torch.no_grad():
         loss, records = window_loss(flow, current(), dt, observe, backward=False, **kwargs)
-    return history, {'beta': flow.beta.item(), 'loss': loss, 'per_frame': records}
+    final = {'beta': flow.beta.item(), 'loss': loss, 'per_frame': records}
+    if getattr(flow, 'inflow_source', None) is not None:
+        final['inflow_strength'] = float(flow.inflow_source.strength.detach())
+    return history, final
 
 
 # ---- prediction past the fitted window --------------------------------------------------------
@@ -666,6 +692,13 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
         missing_inflow=[b for b in missing if b not in filled], filled_inflow=filled)
 
 
+def finish_jet_report(jet_report: dict, jet, full: Window, dt: float):
+    """Final jet strength and its slug-model exit speed (first inflow group's height)."""
+    jet_report['final_strength'] = float(jet.strength)
+    if full.inflow:
+        jet_report['final_exit_speed'] = jet.exit_speed(full.inflow[min(full.inflow)].x, dt)
+
+
 def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb, *, make_vcorr=None,
                       vcorr_kw=None):
     """--chain: fit start..start+frames window by window (vortex_gaussians/chain.py) and write
@@ -737,6 +770,8 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
                 cam = cameras[t][0]
                 save_rgb(render(cam, full.appearance.view(to_world(out['states'][t].x))), args.out / f'rendered_{t:03d}.png')
                 save_rgb(cam.original_image[:3], args.out / f'observed_{t:03d}.png')
+    if flow.inflow_source is not None:
+        finish_jet_report(report['inflow_jet'], flow.inflow_source, full, setup.dt)
     (args.out / 'fit.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     print(f"chain: {len(windows)} windows, beta {args.beta:.6f} -> {flow.beta.item():.6f}"
           + (f"; stopped: {out['error']}" if out['error'] else ''))
@@ -820,6 +855,13 @@ def main():
     p.add_argument('--vcorr-lr', type=float, default=1e-3, help='Adam step on the v_corr kernel weights')
     p.add_argument('--vcorr-weight', type=float, default=1.0,
                    help='lambda_c: weight of mean |v_corr|^2 over the grid in the loss')
+    p.add_argument('--inflow-jet', type=float, metavar='STRENGTH',
+                   help='Inflow source: each inflow group is born with the vorticity of an upward jet '
+                        'over its footprint; STRENGTH is the initial velocity jump across the jet edge '
+                        '(vortex_gaussians/inflow_source.py). Fitted with beta unless --fix-inflow-jet')
+    p.add_argument('--inflow-jet-lr', type=float, default=0.01, help='Adam step on the jet strength')
+    p.add_argument('--inflow-jet-width', type=float, help='Jet edge width (default: one grid spacing)')
+    p.add_argument('--fix-inflow-jet', action='store_true', help='Keep the jet strength at --inflow-jet')
     p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
@@ -834,8 +876,18 @@ def main():
         p.error('--max-substeps must be at least --substeps')
     if not all(map(math.isfinite, (args.lr, args.beta, args.rho_scale))) or min(args.lr, args.rho_scale) <= 0:
         p.error('Use finite coefficients with positive learning rate and density scale')
-    if args.fix_beta and not args.learn_initial:
-        p.error('--fix-beta needs --learn-initial (nothing else to train)')
+    jet_trains = args.inflow_jet is not None and not args.fix_inflow_jet
+    if args.fix_beta and not (args.learn_initial or jet_trains):
+        p.error('--fix-beta needs --learn-initial or a trainable --inflow-jet (nothing else to train)')
+    if args.inflow_jet is not None:
+        if args.no_inflow:
+            p.error('--inflow-jet needs inflow (drop --no-inflow)')
+        if not math.isfinite(args.inflow_jet) or not (math.isfinite(args.inflow_jet_lr) and args.inflow_jet_lr > 0) \
+                or (args.inflow_jet_width is not None
+                    and not (math.isfinite(args.inflow_jet_width) and args.inflow_jet_width > 0)):
+            p.error('Need a finite --inflow-jet, a positive --inflow-jet-lr and a positive --inflow-jet-width')
+    elif args.fix_inflow_jet or args.inflow_jet_width is not None:
+        p.error('--fix-inflow-jet and --inflow-jet-width need --inflow-jet')
     if args.chain is not None:
         if args.chain < 1:
             p.error('--chain must be positive')
@@ -895,6 +947,20 @@ def main():
     kw = dict(substeps=args.substeps, checkpoint=not args.no_checkpoint, integrator=args.integrator,
               forcing={t: rho for t, (_, rho) in gt.items()} if args.forcing == 'gt' else None,
               max_cfl=args.max_cfl, max_substeps=args.max_substeps)
+    jet_report, jet_kw = None, {}
+    if args.inflow_jet is not None:
+        from .inflow_source import InflowJet
+        flow.inflow_source = InflowJet(grid, args.inflow_jet, width=args.inflow_jet_width, up_axis=flow.up_axis,
+                                       trainable=not args.fix_inflow_jet, device=device)
+        jet_report = {**flow.inflow_source.config(), 'lr': args.inflow_jet_lr, 'fixed': args.fix_inflow_jet}
+        if inflow:
+            centre, radius, height = flow.inflow_source.geometry(inflow[min(inflow)].x)
+            jet_report['first_group'] = {'centre': centre.tolist(), 'radius': radius, 'height': height}
+        jet_kw = {'inflow_lr': args.inflow_jet_lr}
+        print(f"inflow source: jet strength {args.inflow_jet:g} ({'fixed' if args.fix_inflow_jet else 'fitted'}, "
+              f"lr {args.inflow_jet_lr:g}), edge width {flow.inflow_source.width:g}"
+              + (f"; first group radius {jet_report['first_group']['radius']:.2f}, "
+                 f"height {jet_report['first_group']['height']:.2f}" if 'first_group' in jet_report else ''))
     make_vcorr, vcorr_kw, vcorr_report = None, {}, None
     if args.vcorr_kernels:
         from .correction import LatticeDFRBF, stride_for_kernels
@@ -927,7 +993,7 @@ def main():
               'initial_lr': args.initial_lr, 'initial_decay': args.initial_decay, 'fix_beta': args.fix_beta,
               'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
               'beta_range': args.beta_range,
-              'forcing': args.forcing, 'velocity_correction': vcorr_report,
+              'forcing': args.forcing, 'velocity_correction': vcorr_report, 'inflow_jet': jet_report,
               'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
     if args.fd_check:
@@ -947,13 +1013,15 @@ def main():
             print('scan: every beta diverged')
     if args.chain is not None:
         return run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, save_rgb,
-                                 make_vcorr=make_vcorr, vcorr_kw=vcorr_kw)
+                                 make_vcorr=make_vcorr, vcorr_kw={**vcorr_kw, **jet_kw})
     torch.cuda.reset_peak_memory_stats()
     history, final = fit_window(flow, window, dt, observe, epochs=args.epochs, lr=args.lr, initial=initial,
                                 initial_lr=args.initial_lr, initial_decay=args.initial_decay,
                                 train_beta=not args.fix_beta, beta_prior=args.beta_prior,
                                 beta_prior_weight=args.beta_prior_weight, beta_range=args.beta_range,
-                                log=print, **vcorr_kw, **kw)
+                                log=print, **vcorr_kw, **jet_kw, **kw)
+    if flow.inflow_source is not None:
+        finish_jet_report(report['inflow_jet'], flow.inflow_source, full, dt)
     if flow.correction is not None:              # the fitted v_corr (also used for predicted frames)
         torch.save(flow.correction.state(), args.out / 'velocity_correction.pt')
     if initial is not None:                      # roll out and report with the learned initial flow

@@ -14,6 +14,10 @@ Correction field (Plan 2, 1.3): any nn.Module mapping points [M, 3] to velocitie
 gradient for the stretching term is taken by central differences. `correction=None` is the
 pure-vortex model (the kernel_num=0 ablation). The penalty lambda_c * mean |v_corr|^2 is
 returned in the step info for the training loop to add.
+
+Inflow source: an optional nn.Module mapping a newborn inflow group's positions [N, 3] to its
+circulation [N, 3] (vortex_gaussians.inflow_source.InflowJet). `born(group)` adds it to the
+group's own circulation; the rollout calls it whenever an inflow group enters.
 """
 
 from __future__ import annotations
@@ -51,7 +55,8 @@ class VortexFlow(nn.Module):
                  fit_beta=True, fit_nu=False, fit_kappa=False, up_axis=1, correction: nn.Module | None = None,
                  gamma_clip: float | None = None, rho_floor: float = 1e-3, volume_max: float | None = None,
                  max_groups: int = 8, volumes_from_state: bool = False, torque_inside_only: bool = False,
-                 stretch_rate_max: float | None = None, device=None, dtype=torch.float32):
+                 stretch_rate_max: float | None = None, inflow_source: nn.Module | None = None,
+                 device=None, dtype=torch.float32):
         super().__init__()
         # Stability guards for long rollouts (off by default; see analysis/stage2_blowup_diagnostic.py):
         #   volume_max          caps V = mass / rho(x); particles in near-empty cells otherwise get V
@@ -81,6 +86,7 @@ class VortexFlow(nn.Module):
             setattr(self, f'raw_{name}', nn.Parameter(raw, requires_grad=fit))
             self._zero[name] = (not fit) and init == 0
         self.correction = correction
+        self.inflow_source = inflow_source
         self._points = grid.points(device=device, dtype=dtype)
 
     # ---- coefficients --------------------------------------------------------------------
@@ -104,7 +110,15 @@ class VortexFlow(nn.Module):
 
     def summary(self) -> dict:
         return {'beta': self.beta.item(), 'nu': self.nu.item(), 'kappa': self.kappa.item(),
-                'boundary': self.poisson.boundary, 'correction': self.correction is not None}
+                'boundary': self.poisson.boundary, 'correction': self.correction is not None,
+                'inflow_source': self.inflow_source is not None}
+
+    def born(self, group: VortexState) -> VortexState:
+        """An inflow group as it enters the flow: plus the inflow source's circulation, if any."""
+        if self.inflow_source is None:
+            return group
+        gamma = group.gamma + self.inflow_source(group.x).to(group.gamma)
+        return VortexState(group.x, gamma, group.s2, group.mass, group.s2_rho, group.volume)
 
     # ---- fields --------------------------------------------------------------------------
     def vorticity_grid(self, state: VortexState) -> torch.Tensor:

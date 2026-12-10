@@ -17,7 +17,8 @@ window's rollout then uses it. It is a velocity added to the vortex velocity, un
 circulation correction above, which only changes the carried initial state.
 
 beta is global: the flow keeps its value from one window to the next and each window continues
-fitting it (unless train_beta is False). Inflow groups enter in the window that contains their
+fitting it (unless train_beta is False). So does an inflow source's strength (flow.inflow_source,
+an InflowJet); each window entry records the value after its fit. Inflow groups enter in the window that contains their
 birth frame, in birth order, so the carried state lines up with the full window's appearance.
 """
 
@@ -128,8 +129,10 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
         vcorr = make_velocity_correction() if make_velocity_correction is not None else None
         if make_velocity_correction is not None:
             flow.correction = vcorr
+        jet = getattr(flow, 'inflow_source', None)
         trains = (train_beta or (initial is not None and initial.u.requires_grad)
-                  or (vcorr is not None and any(q.requires_grad for q in vcorr.parameters())))
+                  or (vcorr is not None and any(q.requires_grad for q in vcorr.parameters()))
+                  or (jet is not None and bool(window.inflow) and any(q.requires_grad for q in jet.parameters())))
         entry = {'start': start, 'frames': window.frames, 'beta_before': flow.beta.item()}
         if log:
             log(f'--- window {start}->{start + window.frames} ({window.initial.n} particles carried, '
@@ -158,6 +161,8 @@ def fit_chain(flow, full: Window, dt: float, observe, *, window_frames: int, epo
             entry['velocity_correction'] = vcorr
         out['velocity_corrections'].update({t: flow.correction for t in window.observed_frames})
         entry['beta'] = flow.beta.item()
+        if jet is not None:
+            entry['inflow_strength'] = float(jet.strength.detach())
         entry['loss'] = sum(r['image_l1'] for r in records)
         out['windows'].append(entry)
         out['records'] += records
@@ -171,7 +176,7 @@ def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initi
     """Re-run a fitted chain without training, from what a --chain fit saves.
 
     windows: [{'start', 'frames', 'beta'}, ...] as in fit.json; window k is rolled out with its
-    fitted beta. Window 0 starts from first_initial (the learned InitialFlow, if any), window k
+    fitted beta (and, with flow.inflow_source set, its fitted 'inflow_strength'). Window 0 starts from first_initial (the learned InitialFlow, if any), window k
     from the carried state plus corrections[start] (a module like InitialFlow, if any).
     velocity_corrections: {start: v_corr module} per window; when given, each window is rolled
     out with flow.correction set to its module (None if absent), as fit_chain did.
@@ -195,8 +200,14 @@ def replay_chain(flow, full: Window, dt: float, observe, windows, *, first_initi
             CarriedCirculation(state.gamma, corrections[start]) if start in corrections else None)
         if velocity_corrections is not None:
             flow.correction = velocity_corrections.get(start)
+        jet = getattr(flow, 'inflow_source', None)
+        if (jet is None) != ('inflow_strength' not in w):
+            raise ValueError(f'Window {start}: the fit ' + ('used' if jet is None else 'did not use')
+                             + ' an inflow source, but flow.inflow_source is ' + ('unset' if jet is None else 'set'))
         with torch.no_grad():
             flow.raw_beta.fill_(float(w['beta']) / flow.BETA_SCALE)
+            if jet is not None:
+                jet.strength.fill_(float(w['inflow_strength']))
             if initial is not None:
                 window = with_initial_circulation(window, initial(window.initial.x).detach())
             _, records, states = window_loss(flow, window, dt, observe, backward=False, keep_states=True,

@@ -7,7 +7,8 @@ against cam.original_image; the per-camera scores are in full_reconstruction_eva
 
 This script does the same for a Stage 2 --chain fit:
   1. replays the fitted rollout (vortex_gaussians.chain.replay_chain) from what the fit saved:
-     initial_flow.pt, correction_XXX.pt and each window's beta in fit.json, and checks the
+     initial_flow.pt, correction_XXX.pt, velocity_correction_XXX.pt, each window's beta and
+     (with an inflow source) jet strength in fit.json, and checks the
      replayed velocity against the saved velocity_grids.pt;
   2. renders every train and test camera of each frame with Stage 2's particles and scores it with
      the same metric calls as evaluate.py (no clamping, same LPIPS models);
@@ -128,6 +129,9 @@ def replay_fit(fit, device):
     flow = VortexFlow(setup.grid, info['boundary'], beta_init=0.0, device=setup.device,
                       volume_max=info.get('volume_max'), torque_inside_only=info.get('torque_inside_only', False),
                       stretch_rate_max=info.get('stretch_rate_max'), gamma_clip=info.get('gamma_clip'))
+    if info.get('inflow_jet'):                  # strength is set per window by replay_chain
+        from vortex_gaussians.inflow_source import InflowJet
+        flow.inflow_source = InflowJet.from_config(info['inflow_jet'], setup.grid, device=setup.device)
     first = load_flow(fit / 'initial_flow.pt', setup.grid, setup.device) if (fit / 'initial_flow.pt').exists() else None
     corrections = {int(p.stem.split('_')[1]): load_flow(p, setup.grid, setup.device)
                    for p in sorted(fit.glob('correction_*.pt'))}
