@@ -18,8 +18,8 @@ import torch
 from tests.test_train_vortex import DT, TRUE_BETA, Fixture, soft_render
 from vortex_gaussians.appearance_drift import COMPONENTS, AppearanceDrift, birth_frames
 from vortex_gaussians.chain import fit_chain, replay_chain
-from vortex_gaussians.train_vortex import (appearance_at, fit_window, image_observer, image_scores,
-                                           run_chain_outputs, window_loss)
+from vortex_gaussians.train_vortex import (agreement_mask, appearance_at, fit_window, image_observer,
+                                           image_scores, run_chain_outputs, window_loss)
 
 D = torch.float64
 FADE = -0.4             # true opacity-logit rate per frame in the drift fixtures
@@ -44,8 +44,21 @@ def drift_fixture(frames=3, birth=2, rate=FADE, segments=None):
     return fx
 
 
-def observer(fx, appearance):
-    return image_observer(fx.cameras, appearance, soft_render, lambda c: c)
+def observer(fx, appearance, agreement=None, cameras=None):
+    return image_observer(cameras or fx.cameras, appearance, soft_render, lambda c: c, agreement=agreement)
+
+
+def one_view_fade_fixture():
+    """drift_fixture, except that the second camera sees no fade: its targets are rendered with
+    the fixed appearance. The fade is then something only one view asks for."""
+    fx = drift_fixture()
+    flow = fx.flow(TRUE_BETA, fit=False)
+    with torch.no_grad():
+        _, _, states = window_loss(flow, fx.window, DT, fx._blank_observer(), backward=False, keep_states=True)
+        for t, s in zip(fx.window.observed_frames, states):
+            cam = fx.cameras[t][1]
+            cam.original_image = soft_render(cam, fx.window.appearance.view(s.x))
+    return fx
 
 
 class Offsets(unittest.TestCase):
@@ -310,6 +323,109 @@ class InAChain(unittest.TestCase):
         back = AppearanceDrift.from_state(state, fx.window.appearance)
         self.assertTrue(torch.equal(back.offsets(5), drift.offsets(5).detach()))
         self.assertIn('rendered_005.png', saved)
+
+
+class CameraAgreement(unittest.TestCase):
+    """View-consistent drift: the drift's image gradient is kept only where the cameras agree."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = drift_fixture()            # both cameras see the fade
+        cls.one = one_view_fade_fixture()   # only the first camera sees it
+
+    def drift(self, fx):
+        drift = AppearanceDrift.for_window(fx.window)
+        drift.add_segment(0, 3)
+        return drift
+
+    def frame_gradient(self, fx, drift, agreement=None, cameras=None, frame=2):
+        """The drift gradient from one frame's cameras, at the true rollout's positions."""
+        flow = fx.flow(TRUE_BETA, fit=False)
+        with torch.no_grad():
+            _, _, states = window_loss(flow, fx.window, DT, fx._blank_observer(), backward=False, keep_states=True)
+        x = states[fx.window.observed_frames.index(frame)].x
+        drift.rates[0].grad = None
+        observer(fx, drift, agreement, cameras)(frame, x, True)
+        return drift.rates[0].grad.clone()
+
+    def test_the_mask_rule(self):
+        g = torch.tensor([[1.0, 1.0, -1.0, 0.0, 2.0],
+                          [3.0, -1.0, -2.0, 0.0, 0.0],
+                          [1.0, 1.0, -1.0, 0.0, 1.0]])
+        self.assertEqual(agreement_mask(g, 1.0).tolist(), [True, False, True, False, False])
+        self.assertEqual(agreement_mask(g, 2 / 3).tolist(), [True, False, True, False, True])
+        self.assertEqual(agreement_mask(g, 1 / 3).tolist(), [True, True, True, False, True])
+        self.assertTrue(agreement_mask(g, 0.0).all())
+
+    def test_agreement_zero_is_the_plain_sum(self):
+        drift = self.drift(self.one)
+        with torch.no_grad():
+            drift.rates[0][:, 0] = 0.5 * FADE
+        plain = self.frame_gradient(self.one, drift)
+        self.assertGreater(float(plain.abs().max()), 0.0)
+        self.assertTrue(torch.allclose(self.frame_gradient(self.one, drift, 0.0), plain, rtol=1e-12, atol=1e-18))
+
+    def per_camera(self, fx, rate):
+        drift = self.drift(fx)
+        with torch.no_grad():
+            drift.rates[0][:, 0] = rate
+        g0, g1 = (self.frame_gradient(fx, drift, cameras={t: [c[k]] for t, c in fx.cameras.items()})
+                  for k in range(2))
+        return drift, g0, g1
+
+    def test_opposite_pushes_are_dropped(self):
+        # Between the two views' optima (fade -0.4 and none) the views pull opposite ways.
+        drift, g0, g1 = self.per_camera(self.one, 0.5 * FADE)
+        disagree = torch.sign(g0) * torch.sign(g1) < 0
+        self.assertGreater(int(disagree[:120, 0].sum()), 100)
+        for agreement in (1.0, 0.5):
+            masked = self.frame_gradient(self.one, drift, agreement)
+            self.assertEqual(float(masked[disagree].abs().max()), 0.0, agreement)
+        # With two cameras, one half also keeps what only one view cares about: all but the opposites.
+        self.assertTrue(torch.allclose(masked[~disagree], (g0 + g1)[~disagree], rtol=1e-12, atol=1e-18))
+
+    def test_shared_pushes_are_kept(self):
+        # Brightening instead of fading: both views push the rate down, so the sum is kept as is.
+        drift, g0, g1 = self.per_camera(self.one, -FADE)
+        agree = torch.sign(g0) * torch.sign(g1) > 0
+        self.assertGreater(int(agree[:120, 0].sum()), 100)
+        masked = self.frame_gradient(self.one, drift, 1.0)
+        self.assertTrue(torch.allclose(masked[agree], (g0 + g1)[agree], rtol=1e-12, atol=1e-18))
+        self.assertEqual(float(masked[~agree].abs().max()), 0.0)        # incl. entries one view ignores
+
+    def test_centre_gradients_are_not_masked(self):
+        fx = self.one
+        drift = self.drift(fx)
+        state = fx.window.initial
+        plain = observer(fx, drift)(1, state.x, True)[1]
+        masked = observer(fx, drift, 1.0)(1, state.x, True)[1]
+        self.assertTrue(torch.equal(plain, masked))
+
+    def fit(self, fx, agreement, epochs=40):
+        drift = self.drift(fx)
+        observe = observer(fx, drift, agreement)
+        history, final = fit_window(fx.flow(TRUE_BETA), fx.window, DT, observe, epochs=epochs, lr=0.1,
+                                    train_beta=False, appearance_drift=drift, drift_lr=0.05)
+        return drift, history, final
+
+    def test_a_fade_all_views_see_is_still_learned(self):
+        drift, history, final = self.fit(self.fx, 1.0)
+        self.assertLess(final['loss'], 0.2 * history[0]['loss'])
+        self.assertLess(float(drift.rates[0][:120, 0].detach().mean()), 0.5 * FADE)
+        self.assertGreater(history[0]['drift_agreement_kept'], 0.5)
+
+    def test_a_fade_one_view_sees_is_not_learned(self):
+        free, _, _ = self.fit(self.one, None)
+        masked, history, _ = self.fit(self.one, 1.0)
+        self.assertLess(float(free.rates[0][:120, 0].detach().mean()), 0.1 * FADE)      # the plain drift fits it
+        self.assertLess(float(masked.rates[0].detach().abs().max()), 1e-12)             # the masked one cannot
+        self.assertEqual(history[0]['drift_agreement_kept'], 0.0)
+        self.assertNotIn('drift_agreement_kept', self.fit(self.one, None, epochs=1)[1][0])
+
+    def test_validation(self):
+        for bad in (-0.1, 1.5, float('nan')):
+            with self.assertRaises(ValueError, msg=bad):
+                observer(self.fx, self.fx.window.appearance, bad)
 
 
 if __name__ == '__main__':

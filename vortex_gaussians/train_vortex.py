@@ -185,19 +185,41 @@ def advance(flow, state: VortexState, dt: float, *, checkpoint: bool = False, in
 Observe = Callable[[int, torch.Tensor, bool], tuple[float, torch.Tensor | None]]
 
 
-def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_world) -> Observe:
+def agreement_mask(per_camera: torch.Tensor, agreement: float) -> torch.Tensor:
+    """Which entries the cameras agree on: |sum over cameras of sign(g)| / cameras >= agreement.
+
+    per_camera: [cameras, ...] gradients. A zero gradient (a camera indifferent to the entry)
+    counts as not agreeing, so agreement 1 keeps an entry only if every camera pushes it the
+    same way; agreement 0 keeps everything."""
+    votes = torch.sign(per_camera).sum(0).abs() / per_camera.shape[0]
+    return votes >= agreement - 1e-12
+
+
+def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_world,
+                   agreement: float | None = None) -> Observe:
     """observe(frame, centres, need_grad) -> (summed L1 over the frame's cameras, d loss / d centres).
 
     render(camera, gaussians) returns [3, H, W]; camera.original_image holds the target RGB.
     to_world maps solver centres to renderer world coordinates (differentiably).
 
     appearance may be time-varying (an AppearanceDrift, rendered with at(frame)); with
-    need_grad its trainable parameters get the frame's image-loss gradient added to .grad."""
+    need_grad its trainable parameters get the frame's image-loss gradient added to .grad.
+
+    agreement (in [0, 1]): view-consistent drift. Each frame's drift gradient is then the sum
+    over cameras only where at least this fraction of the cameras agree on its sign
+    (agreement_mask), and zero elsewhere, so the drift cannot fit what one view wants and the
+    others do not. Only the appearance's trainable parameters are masked; the gradient on the
+    centres is unchanged. observe.agreement_stats counts the entries with a nonzero summed
+    gradient ('total') and those kept ('kept'); fit_window reads and resets it every epoch."""
+    if agreement is not None and not (math.isfinite(agreement) and 0 <= agreement <= 1):
+        raise ValueError('agreement must be in [0, 1]')
+
     def observe(frame, centres, need_grad):
         cams = cameras.get(frame) or []
         if not cams:
             raise ValueError(f'No cameras for frame {frame}')
         extra = trainable_appearance(appearance) if need_grad else []
+        per_camera = [[] for _ in extra]
         total, grad = 0.0, None
         for cam in cams:
             c = centres.detach().requires_grad_(need_grad)
@@ -210,11 +232,26 @@ def image_observer(cameras: dict[int, list], appearance: Appearance, render, to_
             if need_grad:
                 g, *rest = torch.autograd.grad(loss, [c, *extra], allow_unused=True)
                 grad = g if grad is None else grad + g
-                for p, q in zip(extra, rest):
-                    if q is not None:
+                for p, q, store in zip(extra, rest, per_camera):
+                    if agreement is not None:
+                        store.append(torch.zeros_like(p) if q is None else q.detach())
+                    elif q is not None:
                         p.grad = q.detach() if p.grad is None else p.grad + q.detach()
             total += float(loss.detach())
+        if agreement is not None:
+            for p, store in zip(extra, per_camera):
+                stacked = torch.stack(store)
+                summed = stacked.sum(0)
+                keep = agreement_mask(stacked, agreement)
+                active = summed != 0
+                observe.agreement_stats['total'] += int(active.sum())
+                observe.agreement_stats['kept'] += int((keep & active).sum())
+                q = torch.where(keep, summed, torch.zeros_like(summed))
+                p.grad = q if p.grad is None else p.grad + q
         return total, grad
+
+    if agreement is not None:
+        observe.agreement_stats = {'kept': 0, 'total': 0}
     return observe
 
 
@@ -410,7 +447,9 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
 
     appearance_drift: an AppearanceDrift that the observer renders with (the same object); its
     trainable segment is trained with Adam at drift_lr and drift_weight * penalty() (mean squared
-    rate over the Gaussians alive in the segment) added to the image loss."""
+    rate over the Gaussians alive in the segment) added to the image loss. With an observer built
+    with an agreement threshold, each epoch records the fraction of drift entries whose image
+    gradient was kept ('drift_agreement_kept')."""
     # flow.beta is raw_beta * BETA_SCALE in the parameter's dtype: a beta clamped to a bound in an
     # earlier window can read back a rounding error outside it (float32: 0.005 -> 0.004999999888).
     check_beta_options(flow.beta.item(), beta_prior, beta_prior_weight, beta_range,
@@ -450,9 +489,12 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
     def current():
         return window if initial is None else with_initial_circulation(window, initial(window.initial.x))
 
+    stats = getattr(observe, 'agreement_stats', None) if drift is not None else None
     history = []
     for epoch in range(epochs):
         optimizer.zero_grad(set_to_none=True)
+        if stats is not None:
+            stats.update(kept=0, total=0)
         loss, records = window_loss(flow, current(), dt, observe, backward=True, **kwargs)
         entry = {'epoch': epoch, 'beta': flow.beta.item(), 'loss': loss,
                  'max_cfl': max(r['max_cfl'] for r in records), 'per_frame': [r['image_l1'] for r in records]}
@@ -498,6 +540,8 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 raise RuntimeError(f'Missing or non-finite appearance-drift gradient at epoch {epoch}')
             entry.update(drift_penalty=float(penalty.detach()), drift_rms=float(penalty.detach().sqrt()),
                          drift_gradient_norm=float(torch.cat([g.flatten() for g in grads]).norm()))
+            if stats is not None:
+                entry['drift_agreement_kept'] = stats['kept'] / stats['total'] if stats['total'] else 0.0
         history.append(entry)
         if log:
             log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
@@ -507,6 +551,7 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 + (f"  |v_corr| rms {entry['correction_rms']:.4f}" if vcorr is not None else '')
                 + (f"  jet {entry['inflow_strength']:.4f} ({entry['inflow_gradient']:+.2e})" if jet is not None else '')
                 + (f"  drift rms {entry['drift_rms']:.4f}" if drift is not None else '')
+                + (f" (kept {entry['drift_agreement_kept']:.2f})" if 'drift_agreement_kept' in entry else '')
                 + f"  cfl {entry['max_cfl']:.2f}")
         optimizer.step()
         if beta_range is not None:
@@ -916,6 +961,9 @@ def main():
                         'one set of rates per window (vortex_gaussians/appearance_drift.py); WEIGHT multiplies '
                         'the mean squared rate in the loss. Rendering only: the dynamics are unchanged')
     p.add_argument('--appearance-drift-lr', type=float, default=1e-3, help='Adam step on the drift rates')
+    p.add_argument('--appearance-drift-agreement', type=float, metavar='TAU',
+                   help='View-consistent drift: per frame, keep a drift rate\'s image gradient only where at '
+                        'least this fraction of the cameras agree on its sign (1: all cameras)')
     p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
@@ -938,6 +986,10 @@ def main():
             math.isfinite(args.appearance_drift) and args.appearance_drift >= 0
             and math.isfinite(args.appearance_drift_lr) and args.appearance_drift_lr > 0):
         p.error('Need a nonnegative --appearance-drift and a positive --appearance-drift-lr')
+    if args.appearance_drift_agreement is not None and not (
+            args.appearance_drift is not None and math.isfinite(args.appearance_drift_agreement)
+            and 0 <= args.appearance_drift_agreement <= 1):
+        p.error('--appearance-drift-agreement needs --appearance-drift and a value in [0, 1]')
     if args.inflow_jet is not None:
         if args.no_inflow:
             p.error('--inflow-jet needs inflow (drop --no-inflow)')
@@ -1003,10 +1055,13 @@ def main():
         from .appearance_drift import AppearanceDrift
         appearance = AppearanceDrift.for_window(full)
         drift_kw = {'drift_lr': args.appearance_drift_lr, 'drift_weight': args.appearance_drift}
-        drift_report = {'weight': args.appearance_drift, 'lr': args.appearance_drift_lr}
+        drift_report = {'weight': args.appearance_drift, 'lr': args.appearance_drift_lr,
+                        'agreement': args.appearance_drift_agreement}
         print(f'appearance drift: opacity and scale rates per window, lr {args.appearance_drift_lr:g}, '
-              f'weight {args.appearance_drift:g}')
-    observe = image_observer(cameras, appearance, render, to_world)
+              f'weight {args.appearance_drift:g}'
+              + (f', camera agreement {args.appearance_drift_agreement:g}'
+                 if args.appearance_drift_agreement is not None else ''))
+    observe = image_observer(cameras, appearance, render, to_world, agreement=args.appearance_drift_agreement)
     flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device,
                       volumes_from_state=args.forcing == 'gt', volume_max=args.volume_max,
                       torque_inside_only=args.torque_inside_only, stretch_rate_max=args.stretch_rate_max,
