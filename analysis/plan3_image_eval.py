@@ -16,9 +16,11 @@ This script does the same for a Stage 2 --chain fit:
   3. matches each camera to the one Stage 1 scored by comparing the target image with Stage 1's
      saved images/<split>/cam_XXX_frame_YYY_gt.png, and pairs the scores.
 
-Caveat: the ScalarSyn scene config sets use_test_in_training=True, and every Stage 1 baseline was
-trained that way, so Stage 1 fitted its test view too. Stage 2 fits only the train split. The
-train views are the like-for-like comparison; on the test view only Stage 2 is held out.
+Caveat: the ScalarSyn scene config sets use_test_in_training=True, and the first Stage 1 baselines
+were trained that way, so Stage 1 fitted its test view too. Stage 2 fits only the train split, but
+starts from Stage 1's Gaussians and appearance. Each baseline's setting is read from its args.json
+(stage1_saw_test_view) and reported per fit: only with a baseline trained with
+use_test_in_training=False is the test view held out for both stages.
 
     uv run --no-sync python -m analysis.plan3_image_eval results/stage2_chain_s0 ... \
         [--out results/plan3_image_eval.json]
@@ -83,6 +85,30 @@ def stage1_targets(run, split, frame):
     for p in sorted(folder.glob(f'cam_*_frame_{frame:03d}_gt.png')):
         out[int(p.name.split('_')[1])] = imageio.imread(p)
     return out
+
+
+def stage1_saw_test_view(run) -> bool:
+    """Whether a Stage 1 run trained on its test cameras (use_test_in_training in args.json;
+    absent means the base config's default, False)."""
+    path = Path(run) / 'args.json'
+    if not path.is_file():
+        raise FileNotFoundError(f'{path} not found: cannot tell whether Stage 1 saw its test view')
+    value = json.loads(path.read_text()).get('use_test_in_training', False)
+    if not isinstance(value, bool):
+        raise ValueError(f'{path}: use_test_in_training is {value!r}, expected true or false')
+    return value
+
+
+def held_out_note(saw: list[bool]) -> str:
+    """How to read the test-view rows, given whether each fit's Stage 1 baseline saw its test view."""
+    if saw and all(saw):
+        return ('Test view: held out for Stage 2 only (its Stage 1 baseline was trained with '
+                'use_test_in_training=True, and Stage 2 starts from that baseline).')
+    if saw and not any(saw):
+        return ('Test view: held out for both stages (every Stage 1 baseline was trained with '
+                'use_test_in_training=False).')
+    return ('Test view: see the "S1 saw test" column; it is held out for both stages only where that '
+            'column reads no.')
 
 
 def summarise(rows):
@@ -201,6 +227,7 @@ def main():
         if not check['max_relative_velocity_difference'] <= args.tolerance:
             raise SystemExit(f'{fit}: the replay does not reproduce the saved rollout')
         stage1 = parse_full_reconstruction(baseline / 'full_reconstruction_evaluation' / 'metrics.txt')
+        saw_test = stage1_saw_test_view(baseline)
         frames = sorted(replay['states'])
         rows = {'train': [], 'test': []}
         unmatched = {'train': 0, 'test': 0}
@@ -229,7 +256,8 @@ def main():
             return {'stage2': summarise([r['stage2'] for r in sel]), 'stage1': summarise([r['stage1'] for r in sel])}
 
         results.append({
-            'fit': str(fit), 'baseline': str(baseline), 'replay': check, 'unmatched': unmatched,
+            'fit': str(fit), 'baseline': str(baseline), 'stage1_saw_test_view': saw_test,
+            'replay': check, 'unmatched': unmatched,
             'frames': [frames[0], frames[-1]],
             'mean': {s: means(s) for s in rows},
             'windows': {s: [{'frames': [a + 1, a + n], **means(s, a + 1, a + n)} for a, n in windows] for s in rows},
@@ -243,15 +271,16 @@ def main():
     quad = lambda m: f"{fmt(m['psnr'])} / {fmt(m['ssim'], 4)} / {fmt(m['lpips_vgg'], 4)} / {fmt(m['lpips_alex'], 4)}"
     lines = ['# Plan 3 image evaluation', '',
              'evaluate.py metrics (PSNR / SSIM / LPIPS-VGG / LPIPS-Alex) on the cameras both methods were '
-             'scored on, matched by target image. Train views: fitted by both. Test view: held out for '
-             'Stage 2 only (Stage 1 was trained with use_test_in_training=True).', '',
-             '| fit | split | cameras | Stage 2 | Stage 1 | replay max rel. diff | unmatched |', '|' + '---|' * 7]
+             'scored on, matched by target image. Train views: fitted by both. '
+             + held_out_note([e['stage1_saw_test_view'] for e in results]), '',
+             '| fit | split | cameras | Stage 2 | Stage 1 | S1 saw test | replay max rel. diff | unmatched |',
+             '|' + '---|' * 8]
     for e in results:
         for s in ('train', 'test'):
             m = e['mean'][s]
             lines.append(f"| {Path(e['fit']).name} | {s} | {m['stage2']['cameras']} | {quad(m['stage2'])} | "
-                         f"{quad(m['stage1'])} | {e['replay']['max_relative_velocity_difference']:.1e} | "
-                         f"{e['unmatched'][s]} |")
+                         f"{quad(m['stage1'])} | {'yes' if e['stage1_saw_test_view'] else 'no'} | "
+                         f"{e['replay']['max_relative_velocity_difference']:.1e} | {e['unmatched'][s]} |")
     lines += ['', '## Per window (PSNR / SSIM / LPIPS-VGG / LPIPS-Alex)', '',
               '| fit | split | frames | Stage 2 | Stage 1 |', '|---|---|---|---|---|']
     for e in results:

@@ -1,10 +1,13 @@
 """Plan 3 image evaluation helpers (the CUDA replay itself is covered by tests/test_chain.py::ReplayChain)."""
 
+import json
+
 import numpy as np
 import pytest
 import torch
 
-from analysis.plan3_image_eval import image_metrics, load_flow, match_camera, parse_full_reconstruction, summarise
+from analysis.plan3_image_eval import (image_metrics, load_flow, match_camera, parse_full_reconstruction,
+                                     stage1_saw_test_view, summarise, held_out_note)
 
 METRICS_TXT = """================================================================================
 Full Reconstruction Evaluation Results
@@ -82,3 +85,22 @@ def test_load_flow_round_trip(tmp_path):
     loaded = load_flow(tmp_path / 'initial_flow.pt', grid, 'cpu')
     x = torch.rand(20, 3) * 14
     assert torch.equal(loaded(x), flow(x).detach()) and not loaded.u.requires_grad
+
+
+def test_stage1_saw_test_view_reads_args_json(tmp_path):
+    for value, expected in ((True, True), (False, False)):
+        (tmp_path / 'args.json').write_text(json.dumps({'use_test_in_training': value}))
+        assert stage1_saw_test_view(tmp_path) is expected
+    (tmp_path / 'args.json').write_text(json.dumps({'fix_seed': 0}))
+    assert stage1_saw_test_view(tmp_path) is False                      # base config default
+    (tmp_path / 'args.json').write_text(json.dumps({'use_test_in_training': 'True'}))
+    with pytest.raises(ValueError):
+        stage1_saw_test_view(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        stage1_saw_test_view(tmp_path / 'missing')
+
+
+def test_test_view_note():
+    assert 'Stage 2 only' in held_out_note([True, True])
+    assert 'held out for both' in held_out_note([False, False])
+    assert 'S1 saw test' in held_out_note([True, False])
