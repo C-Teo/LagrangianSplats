@@ -5,6 +5,12 @@
 #   bash scripts/run_stage1_sweep.sh                 # seed 0, all 9 runs (~7 h on an RTX 4070 laptop)
 #   SEEDS="0 1 2" bash scripts/run_stage1_sweep.sh   # more seeds
 #   MODES="orig_fixed boussinesq" LAMBDAS="0.1" bash scripts/run_stage1_sweep.sh
+#   # Test view held out (fair reconstruction comparison), runs named <mode>_lam<lambda>_heldout:
+#   MODES=orig LAMBDAS="0.1" SEEDS="0 1" SUFFIX=_heldout \
+#     EXTRA_SET="use_test_in_training=False" bash scripts/run_stage1_sweep.sh
+#
+# EXTRA_SET: space-separated KEY=VALUE overrides passed as extra --set arguments (values
+# without spaces). SUFFIX: appended to <mode>_lam<lambda> in the run name.
 #
 # Each run writes log/stage1/<mode>_lam<lambda>/seed<seed>_<timestamp>/ with args.json
 # (fully resolved settings), momentum_prior.json (beta/nu per window) and metrics.txt.
@@ -21,6 +27,15 @@ MODES=${MODES:-"orig orig_fixed boussinesq"}
 LAMBDAS=${LAMBDAS:-"0.01 0.1 1.0"}
 SEEDS=${SEEDS:-"0"}
 PRUNE=${PRUNE:-1}
+EXTRA_SET=${EXTRA_SET:-""}
+SUFFIX=${SUFFIX:-""}
+[[ "$SUFFIX" =~ ^[A-Za-z0-9_.-]*$ ]] || { echo "SUFFIX may only use letters, digits, _ . -" >&2; exit 2; }
+extra_args=()
+read -ra extra_items <<< "$EXTRA_SET"   # split on whitespace only, no globbing
+for kv in "${extra_items[@]}"; do
+  [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]+$ ]] || { echo "Bad EXTRA_SET item: $kv" >&2; exit 2; }
+  extra_args+=(--set "$kv")
+done
 CONFIG=configs/scenes/scalarsyn_stage1.py
 mkdir -p log/stage1
 SUMMARY=log/stage1/sweep_$(date +%Y-%m-%d_%H-%M-%S).txt
@@ -28,7 +43,7 @@ SUMMARY=log/stage1/sweep_$(date +%Y-%m-%d_%H-%M-%S).txt
 for seed in $SEEDS; do
   for mode in $MODES; do
     for lam in $LAMBDAS; do
-      name="stage1/${mode}_lam${lam}/seed${seed}"
+      name="stage1/${mode}_lam${lam}${SUFFIX}/seed${seed}"
       echo "=== $name ($(date +%H:%M:%S))" | tee -a "$SUMMARY"
       start=$(date +%s)
       # boussinesq_fixbeta: Boussinesq loss with beta held at beta_init (the GT fit), not learned.
@@ -37,7 +52,7 @@ for seed in $SEEDS; do
         *)                  mode_args=(--set "momentum_mode='$mode'") ;;
       esac
       uv run --no-sync python main.py --configs "$CONFIG" \
-        "${mode_args[@]}" --set "lambda_nse=$lam" --set "fix_seed=$seed" \
+        "${mode_args[@]}" --set "lambda_nse=$lam" --set "fix_seed=$seed" "${extra_args[@]}" \
         --set "expname='$name'" > "log/stage1/$(echo "$name" | tr / _).log" 2>&1
       rc=$?
       echo "    exit $rc after $(( $(date +%s) - start ))s" | tee -a "$SUMMARY"
