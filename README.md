@@ -1,31 +1,56 @@
-# LagrangianSplats: Divergence-Free Transport of Gaussian Primitives for Fluid Reconstruction
+# Vortex Gaussians: Enforcing Buoyancy-Driven Momentum in Lagrangian Gaussian Smoke Reconstruction
 
-Official implementation of the SIGGRAPH 2026 paper:
-**LagrangianSplats: Divergence-Free Transport of Gaussian Primitives for Fluid Reconstruction**.
+CSC2539 course project (University of Toronto), built on
+[LagrangianSplats](https://arxiv.org/abs/2605.09299) (Tao, Chen and Chu, SIGGRAPH 2026)
+([project page](https://taoningxiao.github.io/lagrangiansplats/),
+[dataset](https://huggingface.co/datasets/tnx123/LagrangianSplats-Dataset)).
 
-[Project Page](https://taoningxiao.github.io/lagrangiansplats/) | [Paper (arXiv)](https://arxiv.org/abs/2605.09299) | [Dataset (Hugging Face)](https://huggingface.co/datasets/tnx123/LagrangianSplats-Dataset)
-
-![](imgs/representative.jpg)
+![](imgs/vortex_gaussians_overview.png)
 
 ## Overview
 
-LagrangianSplats reconstructs physically valid 3D fluid motion from sparse 2D observations by transporting Gaussian primitives with a divergence-free velocity representation.
+LagrangianSplats reconstructs 3D smoke from multi-view video: the density is a set of Gaussians
+moved by a divergence-free velocity, fitted in sliding windows. Its momentum equation is only a
+soft, force-free penalty, so the velocity is free to be wrong wherever the images do not constrain
+it. This project works in two stages.
 
-Our framework couples:
+**Stage 1: a corrected soft prior (negative result).** We fixed the stretching term of the original
+vorticity residual and added Boussinesq buoyancy and viscosity with learned coefficients β and ν.
+On the 3D ground truth these terms explain only about 13% of the force-free residual, and in a
+12-run sweep the corrected soft prior did not improve the reconstructed velocity consistently,
+while any prior strength cost image quality. `configs/base.py:momentum_mode` selects the
+prior: `orig` (paper), `orig_fixed` or `boussinesq`.
 
-- A Lagrangian 3D Gaussian Splatting representation for transport-consistent motion modeling.
-- A continuous divergence-free kernel velocity field that enforces incompressibility by construction.
-- A sliding-window optimization scheme that enables tractable long-horizon gradient propagation.
+**Stage 2: Vortex Gaussians (`vortex_gaussians/`).** The rendered Gaussians become vortex elements.
+Each carries a circulation that is splatted to a vorticity grid; the velocity comes from a spectral
+Poisson solve, and the Gaussians are advected with vortex stretching and a Boussinesq buoyancy
+torque. Momentum is therefore built into the representation rather than penalised. A learned
+initial flow, per-window corrections in chained 10-frame windows, and a small per-Gaussian
+appearance drift complete the model. β is learned inside a physical range estimated from the
+plume's observed rise speed, without ground truth.
 
-## Abstract
+## Results (ScalarSyn, test camera held out)
 
-Reconstructing 3D fluid velocity fields from sparse 2D video observations is a highly ill-posed inverse problem, demanding both transport consistency with observed motion and physical validity under fluid laws. Existing methods typically impose these constraints through soft penalties, often leading to compromised accuracy and convergence issues. We introduce a reconstruction framework that structurally enforces both constraints.
+Mean of three held-out Stage 1 baselines; velocity is compared with ground truth inside the smoke.
 
-Specifically, we parameterize the reconstructed velocity using a continuous divergence-free kernel representation, driving the advection of a Lagrangian 3D Gaussian Splatting representation. This formulation intrinsically guarantees both flow incompressibility and long-range transport coherence by construction. To enable efficient optimization of such a constrained system, we introduce a sliding-window scheme that propagates gradients over meaningful temporal horizons while maintaining tractable training costs.
+| | Stage 1 (LagrangianSplats) | Stage 2 (ours) |
+|---|---|---|
+| Test PSNR / SSIM | 27.44 / 0.918 | 27.41 / 0.918 |
+| Velocity MSE | 0.0863 | **0.0498** (42% lower) |
+| Velocity cosine | 0.499 | **0.575** |
+| Forecast frames 11–28 (fit on 0–10): velocity MSE | 0.1209 | **0.0712** |
+| Forecast frames 11–28: test PSNR | 20.88 | **24.01** |
+
+- Buoyancy does not change the fitted images (test PSNR 27.0 dB for every β) but the forecast needs
+  it: with β = 0 the visible-smoke velocity error is 20% higher than with the true β, and the
+  forecast renders 1.3 dB worse. The learned β lands within 15% of ground truth.
+- Limitations: the plume core is about half as fast as ground truth, because vortex elements exist
+  only where smoke is visible; Stage 2 fits its training views 9.5 dB worse than Stage 1's per-frame
+  fit; all results are on one scene so far (ScalarReal and Biplume have passed preliminary checks).
 
 ## Installation
 
-The paper results were produced with Python 3.7, PyTorch 1.13.1, and CUDA 11.7 on NVIDIA RTX 4090. This fork manages dependencies with [uv](https://docs.astral.sh/uv/) on Python 3.13, with current library versions pinned and hashed in `uv.lock` (PyTorch 2.15, CUDA 13).
+The original LagrangianSplats results were produced with Python 3.7, PyTorch 1.13.1, and CUDA 11.7 on NVIDIA RTX 4090. This fork manages dependencies with [uv](https://docs.astral.sh/uv/) on Python 3.13, with current library versions pinned and hashed in `uv.lock` (PyTorch 2.15, CUDA 13).
 
 ```bash
 uv sync
@@ -125,29 +150,62 @@ gt/biplume
 
 `scalarreal` is real-captured and does not include default GT volumes. GT files are only required for evaluation against reference density/velocity fields.
 
-## Quick Start
+## Usage
 
-Run reconstruction and evaluation for one scene:
+Always run with `uv run --no-sync` (see Installation).
+
+### Stage 1 (LagrangianSplats baselines)
 
 ```bash
-uv run --no-sync python main.py --configs configs/scenes/<scene>.py
+uv run --no-sync python main.py --configs configs/scenes/<scene>.py   # original pipeline, one scene
+# Held-out baselines used by Stage 2 (test camera excluded from training), ~37 min each on an RTX 4070 Laptop:
+MODES=orig LAMBDAS=0.1 SEEDS="0 1" SUFFIX=_heldout EXTRA_SET="use_test_in_training=False" \
+  bash scripts/run_stage1_sweep.sh
+# Momentum-prior sweep (orig / orig_fixed / boussinesq x lambda); CONFIG=configs/scenes/<scene>_stage1.py for other scenes
+bash scripts/run_stage1_sweep.sh
 ```
 
-Available scenes:
+Scenes: `scalarsyn`, `scalarreal`, `suzanne`, `sphere`, `biplume`. Stage 1 runs write
+`log/stage1/<mode>_lam<lambda><suffix>/seed<k>_<timestamp>/` (checkpoints, per-frame Gaussians and
+velocities, `metrics.txt`, image evaluation).
+
+### Stage 2 (Vortex Gaussians)
+
+Whole-sequence fit on a Stage 1 baseline, about 25 min on an RTX 4070 Laptop:
+
+```bash
+uv run --no-sync python -m vortex_gaussians.train_vortex --baseline log/stage1/orig_lam0.1_heldout/seed0_<timestamp> \
+  --start 0 --frames 28 --chain 10 --epochs 120 --substeps 6 --max-cfl 0.5 --lr 0.2 \
+  --torque-inside-only --stretch-rate-max 1.0 --gamma-clip 85 \
+  --init-circulation zero --learn-initial --initial-lr 0.01 --beta 0.009 --beta-range 0.005 0.045 \
+  --initial-decay 3.0 --fill-missing-inflow --appearance-drift 100 \
+  --out results/stage2_chain_drift100_heldout_s0
+uv run --no-sync python -m analysis.plan3_velocity_eval results/stage2_chain_drift100_heldout_s0 \
+  --out results/plan3_velocity_eval.json
+uv run --no-sync python -m analysis.plan3_image_eval results/stage2_chain_drift100_heldout_s0 \
+  --tolerance 0.1 --out results/plan3_image_eval.json
+```
+
+Forecast instead: replace `--frames 28 --chain 10` with `--frames 10 --predict 18` (fit frames 0–10,
+roll out 11–28 without their images). Other options: `--beta 0 --fix-beta` or
+`--beta 0.008 --fix-beta` in place of `--beta 0.009 --beta-range ...` (buoyancy ablation), `--nu` / `--fit-nu` (viscosity, single window only).
+`results/*.sh` hold the exact commands behind each result.
+
+### Layout
 
 ```text
-scalarsyn
-scalarreal
-suzanne
-sphere
-biplume
+vortex_gaussians/   Stage 2 model: splatting, Poisson solve, dynamics, chaining, initial flow, drift
+analysis/           evaluation (plan3_*, stage2_velocity_eval), figures, diagnostics
+velocity_training/  Stage 1 training, including the momentum priors
+configs/            base settings and per-scene configs (*_stage1.py for the Stage 1 sweep)
+scripts/            install, Stage 1 sweep, run pruning
+tests/              unit tests (uv run --no-sync python -m pytest tests)
+results/, log/      outputs (gitignored)
 ```
-
-Outputs are saved under `log/<expname>_<timestamp>/` (including checkpoints, visualizations, and videos).
 
 ## Citation
 
-If you find this project useful, please cite:
+This project builds on LagrangianSplats; please cite the original paper:
 
 ```bibtex
 @article{tao2026lagrangiansplats,
@@ -160,4 +218,5 @@ If you find this project useful, please cite:
 
 ## License
 
-This project is released under the MIT License. See `LICENSE` for details.
+This project is released under the MIT License, as is LagrangianSplats. See `LICENSE` for details.
+The CUDA extensions have their own non-commercial licence (see [CUDA extensions](#cuda-extensions)).
