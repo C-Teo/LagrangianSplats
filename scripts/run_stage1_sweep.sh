@@ -9,6 +9,7 @@
 #   MODES=orig LAMBDAS="0.1" SEEDS="0 1" SUFFIX=_heldout \
 #     EXTRA_SET="use_test_in_training=False" bash scripts/run_stage1_sweep.sh
 #
+# CONFIG: scene config (default configs/scenes/scalarsyn_stage1.py).
 # EXTRA_SET: space-separated KEY=VALUE overrides passed as extra --set arguments (values
 # without spaces). SUFFIX: appended to <mode>_lam<lambda> in the run name.
 #
@@ -36,7 +37,8 @@ for kv in "${extra_items[@]}"; do
   [[ "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*=[^[:space:]]+$ ]] || { echo "Bad EXTRA_SET item: $kv" >&2; exit 2; }
   extra_args+=(--set "$kv")
 done
-CONFIG=configs/scenes/scalarsyn_stage1.py
+CONFIG=${CONFIG:-configs/scenes/scalarsyn_stage1.py}   # e.g. configs/scenes/scalarreal_stage1.py
+[[ -f "$CONFIG" && "$CONFIG" == configs/scenes/*.py ]] || { echo "CONFIG must be a file under configs/scenes/" >&2; exit 2; }
 mkdir -p log/stage1
 SUMMARY=log/stage1/sweep_$(date +%Y-%m-%d_%H-%M-%S).txt
 
