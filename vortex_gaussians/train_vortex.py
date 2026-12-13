@@ -464,6 +464,9 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
     learn_initial = initial is not None and initial.u.requires_grad
     if learn_initial:
         params.append({'params': [initial.u], 'lr': initial_lr})
+    train_nu = flow.raw_nu.requires_grad       # viscosity: vortex cores widen as ds2/dt = 2 nu
+    if train_nu:
+        params.append({'params': [flow.raw_nu], 'lr': lr})
     vcorr = trainable_correction(flow)
     if vcorr is not None:
         if not (math.isfinite(correction_weight) and correction_weight >= 0):
@@ -496,7 +499,7 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
         if stats is not None:
             stats.update(kept=0, total=0)
         loss, records = window_loss(flow, current(), dt, observe, backward=True, **kwargs)
-        entry = {'epoch': epoch, 'beta': flow.beta.item(), 'loss': loss,
+        entry = {'epoch': epoch, 'beta': flow.beta.item(), 'nu': flow.nu.item(), 'loss': loss,
                  'max_cfl': max(r['max_cfl'] for r in records), 'per_frame': [r['image_l1'] for r in records]}
         if train_beta:
             grad = flow.raw_beta.grad
@@ -508,6 +511,11 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
                 penalty.backward()
                 entry['beta_penalty'] = float(penalty.detach())
                 entry['prior_beta_gradient'] = flow.raw_beta.grad.item() - entry['raw_beta_gradient']
+        if train_nu:
+            grad = flow.raw_nu.grad
+            if grad is None or not torch.isfinite(grad).all():
+                raise RuntimeError(f'Missing or non-finite viscosity gradient at epoch {epoch}')
+            entry['raw_nu_gradient'] = grad.item()
         if learn_initial:
             penalty = initial.penalty()
             if initial_decay:
@@ -547,6 +555,7 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
             log(f"epoch {epoch:3d}  beta {entry['beta']:.6f}  loss {loss:.6f}"
                 + (f"  grad {entry['raw_beta_gradient']:+.3e}" if train_beta else '')
                 + (f"  prior {entry['beta_penalty']:.3e}" if 'beta_penalty' in entry else '')
+                + (f"  nu {entry['nu']:.5f} ({entry['raw_nu_gradient']:+.2e})" if train_nu else '')
                 + (f"  |u| rms {entry['u_rms']:.4f}  |du| {entry['initial_gradient_norm']:.3e}" if learn_initial else '')
                 + (f"  |v_corr| rms {entry['correction_rms']:.4f}" if vcorr is not None else '')
                 + (f"  jet {entry['inflow_strength']:.4f} ({entry['inflow_gradient']:+.2e})" if jet is not None else '')
@@ -560,7 +569,7 @@ def fit_window(flow, window, dt, observe, *, epochs: int, lr: float, initial=Non
     kwargs.pop('checkpoint', None)
     with torch.no_grad():
         loss, records = window_loss(flow, current(), dt, observe, backward=False, **kwargs)
-    final = {'beta': flow.beta.item(), 'loss': loss, 'per_frame': records}
+    final = {'beta': flow.beta.item(), 'nu': flow.nu.item(), 'loss': loss, 'per_frame': records}
     if getattr(flow, 'inflow_source', None) is not None:
         final['inflow_strength'] = float(flow.inflow_source.strength.detach())
     return history, final
@@ -924,6 +933,10 @@ def main():
     p.add_argument('--initial-factor', type=int, default=2, help='Coarsening of the learned initial field')
     p.add_argument('--initial-lr', type=float, default=0.01)
     p.add_argument('--initial-decay', type=float, default=0.0, help='Weight of mean(u^2) in the loss')
+    p.add_argument('--nu', type=float, default=0.0,
+                   help='Viscosity: vortex core variance grows as ds2/dt = 2 nu (fine cells^2 per time unit; '
+                        'default 0, none). With --fit-nu, the starting value (must then be positive)')
+    p.add_argument('--fit-nu', action='store_true', help='Learn the viscosity nu from the images')
     p.add_argument('--fix-beta', action='store_true', help='Keep beta at --beta (with --learn-initial)')
     p.add_argument('--beta-prior', type=float, nargs=2, metavar=('MEAN', 'SCALE'),
                    help='Gaussian prior on beta: adds W * ((beta - MEAN) / SCALE)^2 to the loss')
@@ -1014,6 +1027,10 @@ def main():
             p.error('--chain fits the whole of --frames; drop --predict, --scan and --fd-check')
     if args.no_inflow and args.fill_missing_inflow:
         p.error('--fill-missing-inflow needs inflow (drop --no-inflow)')
+    if not (math.isfinite(args.nu) and args.nu >= 0) or (args.fit_nu and args.nu <= 0):
+        p.error('--nu must be finite and nonnegative, and positive with --fit-nu (softplus cannot start at 0)')
+    if (args.nu or args.fit_nu) and args.chain is not None:
+        p.error('--nu/--fit-nu is single-window only for now (the chain replay does not restore nu)')
     if args.fix_beta and (args.beta_prior or args.beta_range):
         p.error('--beta-prior and --beta-range need a trainable beta (drop --fix-beta)')
     try:
@@ -1103,7 +1120,7 @@ def main():
               + (f', camera agreement {args.appearance_drift_agreement:g}'
                  if args.appearance_drift_agreement is not None else ''))
     observe = image_observer(cameras, appearance, render, to_world, agreement=args.appearance_drift_agreement)
-    flow = VortexFlow(grid, args.boundary, beta_init=args.beta, device=device,
+    flow = VortexFlow(grid, args.boundary, beta_init=args.beta, nu_init=args.nu, fit_nu=args.fit_nu, device=device,
                       volumes_from_state=args.forcing == 'gt', volume_max=args.volume_max,
                       torque_inside_only=args.torque_inside_only, stretch_rate_max=args.stretch_rate_max,
                       gamma_clip=args.gamma_clip)
@@ -1155,7 +1172,7 @@ def main():
               'learn_initial': args.learn_initial, 'initial_factor': args.initial_factor,
               'initial_lr': args.initial_lr, 'initial_decay': args.initial_decay, 'fix_beta': args.fix_beta,
               'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
-              'beta_range': args.beta_range,
+              'beta_range': args.beta_range, 'nu_init': args.nu, 'fit_nu': args.fit_nu,
               'forcing': args.forcing, 'velocity_correction': vcorr_report, 'inflow_jet': jet_report,
               'appearance_drift': drift_report, 'band': band_report,
               'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
@@ -1244,6 +1261,8 @@ def main():
                 print(f"{split} views, predicted frames {pred[0] if pred else '-'}-{pred[-1] if pred else '-'}: "
                       f"rollout PSNR {mean(sc['rollout'], 'psnr'):.2f} dB vs frozen {mean(sc['frozen'], 'psnr'):.2f} dB")
     (args.out / 'fit.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
+    if args.fit_nu:
+        print(f"nu {args.nu:.6f} -> {final['nu']:.6f}")
     print(f"beta {args.beta:.6f} -> {final['beta']:.6f}, loss {history[0]['loss']:.6f} -> {final['loss']:.6f}"
           if history else f"loss {final['loss']:.6f}")
     print(f'Wrote {args.out}')

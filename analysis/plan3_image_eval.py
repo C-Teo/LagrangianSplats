@@ -143,6 +143,8 @@ def replay_fit(fit, device):
         raise SystemExit(f'{fit} is not a --chain fit')
     if info.get('forcing', 'splat') != 'splat':
         raise SystemExit(f'{fit}: only splat forcing can be replayed')
+    if info.get('nu_init') or info.get('fit_nu'):
+        raise SystemExit(f'{fit}: fits with viscosity cannot be replayed yet')
     if info.get('chain_error'):
         raise SystemExit(f'{fit}: the chain stopped early ({info["chain_error"]})')
     baseline = Path(info['baseline'])
