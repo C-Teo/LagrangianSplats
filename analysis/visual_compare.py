@@ -161,8 +161,8 @@ def velocity_figure(fits, labels, frames, out, device, evals):
         axes[0, c].set_title(name, fontsize=9, color=INK)
     for ax in axes.ravel():
         style(ax)
-    fig.suptitle(f'Velocity, mid-depth slice z = {zc} (colour: speed; arrows: in-plane velocity; '
-                 'grey line: GT smoke boundary). Scores: whole volume, this frame', color=INK, fontsize=10)
+    fig.suptitle(f'Velocity, mid-depth slice z = {zc}. Colour: speed; arrows: in-plane velocity;\n'
+                 'grey line: GT smoke boundary. Scores: whole volume, this frame', color=INK, fontsize=10)
     fig.savefig(out, dpi=130)
     plt.close(fig)
 
