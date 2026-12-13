@@ -188,3 +188,16 @@ def test_cli_end_to_end(tmp_path, monkeypatch):
     assert rows[2]['stage2']['mse'] == pytest.approx(rows[2]['zero']['mse'])
     assert [w['frames'] for w in e['windows']['stage2']] == [[1, 1], [2, 2]]
     assert out.with_suffix('.md').read_text().count('| yes |') == 1
+
+
+def test_forecast_block_averages_only_frames_after_the_fit():
+    from analysis.plan3_velocity_eval import forecast_block
+
+    def m(v):
+        return {k: v for k in ('mse', 'cosine', 'vor_mse', 'div', 'gt_div', 'relative_l2', 'mse_w', 'cosine_w')}
+    rows = [{'frame': t, 'stage2': m(t), 'stage1': m(10 * t), 'zero': m(1.0),
+             **({'stage1_hold': m(100.0)} if t > 2 else {})} for t in range(5)]
+    f = forecast_block(rows, 2)
+    assert f['frames'] == [3, 4]
+    assert f['stage2']['mse'] == 3.5 and f['stage1']['mse'] == 35.0 and f['stage1_hold']['mse'] == 100.0
+    assert forecast_block(rows, 4) is None

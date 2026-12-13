@@ -157,6 +157,17 @@ def window_means(per_frame, windows, method):
     return out
 
 
+def forecast_block(per_frame, fit_end):
+    """Means over the frames after the fitted ones (fit_end = start + fit_frames), per method.
+    None when the fit has no such frames (whole-sequence fits)."""
+    rows = [r for r in per_frame if r['frame'] > fit_end]
+    if not rows:
+        return None
+    methods = [m for m in ('stage2', 'stage1', 'stage1_hold', 'zero') if all(m in r for r in rows)]
+    return {'frames': [rows[0]['frame'], rows[-1]['frame']],
+            **{m: summarise([r[m] for r in rows]) for m in methods}}
+
+
 def main():
     import argparse
 
@@ -223,12 +234,18 @@ def main():
                             'reproduces_metrics_txt': reproduces(mean, reference) if reference and full_range else None}
 
     zero = {}
+    held = {}                                   # (baseline, frame) -> Stage 1's velocity at that frame
     results = []
     for fit, info in fits:
         saved = torch.load(fit / 'velocity_grids.pt', map_location='cpu', weights_only=True)
         grids = stage2_frames(saved, args.part)
         base = stage1[str(Path(info['baseline']))]
         s1_rows = {r['frame']: r for r in base['per_frame']}
+        # Forecast fits (--predict): frames after start + fit_frames were never seen by Stage 2.
+        # Stage 1's forecast is its velocity at the last fitted frame, held fixed.
+        fit_end = int(info['start']) + int(saved.get('fit_frames', 0)) if 'windows' not in saved else None
+        hold_path = (Path(info['baseline']) / 'frame_velocities' / f'frame_{fit_end:03d}_velocity.pth'
+                     if fit_end is not None else None)
         per_frame = []
         for t in frames:
             if t not in grids or t not in s1_rows:
@@ -239,6 +256,11 @@ def main():
                 zero[t] = frame_metrics(np.zeros((len(points), 3), np.float32), lengths, vel, dens)
             row = {'frame': t, 'stage2': frame_metrics(v2, lengths, vel, dens),
                    'stage1': {k: v for k, v in s1_rows[t].items() if k != 'frame'}, 'zero': zero[t]}
+            if fit_end is not None and t > fit_end and hold_path.exists():
+                key = (info['baseline'], fit_end)
+                if key not in held:
+                    held[key] = stage1_velocity(hold_path, points, args.device).numpy()
+                row['stage1_hold'] = frame_metrics(held[key], lengths, vel, dens)
             per_frame.append(row)
             print(f"stage2 {fit.name} frame {t}: mse {row['stage2']['mse']:.5f} (S1 {row['stage1']['mse']:.5f}) "
                   f"cos {row['stage2']['cosine']:.4f} (S1 {row['stage1']['cosine']:.4f})")
@@ -248,6 +270,7 @@ def main():
             'frames': [r['frame'] for r in per_frame],
             'mean': {m: summarise([r[m] for r in per_frame]) for m in ('stage2', 'stage1', 'zero')},
             'windows': {m: window_means(per_frame, windows, m) for m in ('stage2', 'stage1')},
+            'forecast': forecast_block(per_frame, fit_end) if fit_end is not None else None,
             'per_frame': per_frame,
         })
 
@@ -282,6 +305,21 @@ def main():
             for w2, w1 in zip(e['windows']['stage2'], e['windows']['stage1']):
                 lines.append(f"| {Path(e['fit']).name} | {w2['frames'][0]}–{w2['frames'][1]} | "
                              f"{fmt(w2['mse'])} / {fmt(w2['cosine'], 4)} | {fmt(w1['mse'])} / {fmt(w1['cosine'], 4)} |")
+        forecasts = [e for e in results if e.get('forecast')]
+        if forecasts:
+            lines += ['', '## Forecast frames (after the fit; Stage 2 never saw them)', '',
+                      'S1 = Stage 1 reconstruction (it trained on these frames); S1 hold = Stage 1 velocity at the '
+                      'last fitted frame, held fixed (its forecast).', '',
+                      '| fit | frames | method | vel MSE | rel L2 | cosine | vor MSE | MSE_w / cos_w |', '|' + '---|' * 8]
+            for e in forecasts:
+                f = e['forecast']
+                for m in ('stage2', 'stage1', 'stage1_hold', 'zero'):
+                    if m not in f:
+                        continue
+                    s = f[m]
+                    lines.append(f"| {Path(e['fit']).name} | {f['frames'][0]}–{f['frames'][1]} | {m} | {fmt(s['mse'])} | "
+                                 f"{fmt(s['relative_l2'], 3)} | {fmt(s['cosine'], 4)} | {fmt(s['vor_mse'])} | "
+                                 f"{fmt(s['mse_w'], 4)} / {fmt(s['cosine_w'], 3)} |")
     md = args.out.with_suffix('.md')
     md.write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
