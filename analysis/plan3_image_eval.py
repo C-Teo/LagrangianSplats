@@ -163,6 +163,17 @@ def replay_fit(fit, device):
     first = load_flow(fit / 'initial_flow.pt', setup.grid, setup.device) if (fit / 'initial_flow.pt').exists() else None
     corrections = {int(p.stem.split('_')[1]): load_flow(p, setup.grid, setup.device)
                    for p in sorted(fit.glob('correction_*.pt'))}
+    if info.get('band'):                        # invisible vortex particles (vortex_gaussians/band.py)
+        from vortex_gaussians.band import BandCirculation, add_band
+        band = torch.load(fit / 'band.pt', map_location='cpu', weights_only=True)
+        full, span = add_band(full, band['positions'].to(setup.device), float(band['s2']))
+        if list(span) != [int(i) for i in band['span']]:
+            raise SystemExit(f'{fit}: band indices {span} do not match the fit ({band["span"]})')
+        volume = band['volume'].to(setup.device)
+        if first is None:
+            raise SystemExit(f'{fit}: a band fit needs its initial_flow.pt')
+        first = BandCirculation(first, span, volume)
+        corrections = {t: BandCirculation(c, span, volume) for t, c in corrections.items()}
     vcorr_paths = sorted(fit.glob('velocity_correction_*.pt'))
     vcorr = {int(p.stem.rsplit('_', 1)[1]): LatticeDFRBF.from_state(
         torch.load(p, map_location='cpu', weights_only=True), setup.grid, device=setup.device)

@@ -803,6 +803,9 @@ def run_chain_outputs(args, setup, flow, full, observe, initial, kw, report, sav
     drift = appearance if hasattr(appearance, 'add_segment') else None
     make = (lambda: InitialFlow(grid, args.initial_factor, device=setup.device)) \
         if args.chain_correction == 'learn' else None
+    if make is not None and getattr(setup, 'band', None) is not None:
+        from .band import BandCirculation
+        plain, make = make, lambda: BandCirculation(plain(), *setup.band)
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
     out = fit_chain(flow, full, setup.dt, observe, window_frames=args.chain, epochs=args.epochs, lr=args.lr,
@@ -964,6 +967,11 @@ def main():
     p.add_argument('--appearance-drift-agreement', type=float, metavar='TAU',
                    help='View-consistent drift: per frame, keep a drift rate\'s image gradient only where at '
                         'least this fraction of the cameras agree on its sign (1: all cameras)')
+    p.add_argument('--band-width', type=int, default=0,
+                   help='Invisible vortex particles (vortex_gaussians/band.py): carry circulation in a band '
+                        'of this many grid nodes around the smoke particles (0 = off; needs --learn-initial)')
+    p.add_argument('--band-block', type=int, default=3,
+                   help='One band particle per block^3 grid nodes of the band')
     p.add_argument('--out', type=Path, default=Path('results/stage2_train_vortex'))
     args = p.parse_args()
     if min(args.frames, args.epochs + 1, args.substeps, args.grid_scale) < 1 or min(args.start, args.predict) < 0:
@@ -1019,6 +1027,10 @@ def main():
             or not (math.isfinite(args.vcorr_lr) and args.vcorr_lr > 0) \
             or not (math.isfinite(args.vcorr_weight) and args.vcorr_weight >= 0):
         p.error('Need --vcorr-kernels >= 0, positive --vcorr-radius and --vcorr-lr, nonnegative --vcorr-weight')
+    if args.band_width < 0 or args.band_block < 1:
+        p.error('Need --band-width >= 0 and --band-block >= 1')
+    if args.band_width and not args.learn_initial:
+        p.error('--band-width needs --learn-initial (band circulation comes from the learned flow)')
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')
 
@@ -1029,6 +1041,29 @@ def main():
     grid, dt, full, cameras, render, to_world = (setup.grid, setup.dt, setup.window, setup.cameras,
                                                  setup.render, setup.to_world)
     shape, device, origin = grid.shape, setup.device, setup.origin
+    setup.band, band_report, band_saved = None, None, None
+    if args.band_width:
+        from .band import add_band, band_particles
+        smoke_only = full
+        positions, band_volume = band_particles(full.initial.x, grid, width=args.band_width, block=args.band_block)
+        full, band_span = add_band(full, positions, grid.h ** 2)
+        setup.band = (band_span, band_volume)
+        with torch.no_grad():                      # band particles must not change any image
+            t0 = min(cameras)
+            x0 = full.initial.x
+            with_band = render(cameras[t0][0], full.appearance.view(to_world(x0)))
+            without = render(cameras[t0][0], smoke_only.appearance.view(to_world(x0[:band_span[0]])))
+            band_image_difference = float((with_band - without).abs().max())
+        if band_image_difference > 1e-4:
+            raise SystemExit(f'Band particles change the render (max difference {band_image_difference:.2e})')
+        band_report = {'width': args.band_width, 'block': args.band_block, 'particles': len(positions),
+                       'span': list(band_span), 'owned_volume': float(band_volume.sum()),
+                       'render_difference': band_image_difference}
+        band_saved = {'positions': positions.cpu(), 'volume': band_volume.cpu(), 'span': list(band_span),
+                      's2': grid.h ** 2, 'width': args.band_width, 'block': args.band_block}
+        print(f'band: {len(positions)} invisible vortex particles (width {args.band_width}, blocks '
+              f'{args.band_block}^3, {float(band_volume.sum()) / grid.cell_volume:.0f} nodes owned); '
+              f'render difference {band_image_difference:.1e}')
     gt = None
     if args.init_circulation == 'gt' or args.forcing == 'gt':
         gt = gt_frames(args.gt_dir, range(args.start, args.start + total + 1), setup.lengths,
@@ -1041,6 +1076,9 @@ def main():
                           if args.init_circulation == 'stage1' else None}[args.init_circulation]
         initial = InitialFlow(grid, args.initial_factor if args.learn_initial else 1, init=start_velocity,
                               trainable=args.learn_initial, device=device)
+        if setup.band is not None:
+            from .band import BandCirculation
+            initial = BandCirculation(initial, *setup.band)
         if not args.learn_initial:
             with torch.no_grad():
                 full = with_initial_circulation(full, initial(full.initial.x))
@@ -1054,6 +1092,9 @@ def main():
     if args.appearance_drift is not None:
         from .appearance_drift import AppearanceDrift
         appearance = AppearanceDrift.for_window(full)
+        if setup.band is not None:
+            from .band import hide_from_drift
+            hide_from_drift(appearance, setup.band[0])
         drift_kw = {'drift_lr': args.appearance_drift_lr, 'drift_weight': args.appearance_drift}
         drift_report = {'weight': args.appearance_drift, 'lr': args.appearance_drift_lr,
                         'agreement': args.appearance_drift_agreement}
@@ -1116,9 +1157,11 @@ def main():
               'beta_prior': args.beta_prior, 'beta_prior_weight': args.beta_prior_weight if args.beta_prior else None,
               'beta_range': args.beta_range,
               'forcing': args.forcing, 'velocity_correction': vcorr_report, 'inflow_jet': jet_report,
-              'appearance_drift': drift_report,
+              'appearance_drift': drift_report, 'band': band_report,
               'cameras_per_frame': {t: len(c) for t, c in cameras.items()}}
     args.out.mkdir(parents=True, exist_ok=True)
+    if band_saved is not None:
+        torch.save(band_saved, args.out / 'band.pt')
     if args.fd_check:
         report['fd_check'] = finite_difference_check(flow, window, dt, observe, eps=args.fd_eps, **kw)
         print('fd check:', json.dumps(report['fd_check']))
