@@ -43,3 +43,20 @@ def test_density_weighted_metrics():
     assert abs(m['cosine_w'] - 0.75) < 1e-12             # weighted: (3 * 1 + 1 * 0) / 4
     assert abs(m['mse_w'] - (1 * (2 / 3)) / 4) < 1e-12   # cell 1 error |(-1, 1, 0)|^2 / 3 per component
     assert 'mse_w' not in masked_metrics(est, truth, mask)
+
+
+def test_gt_velocity_dir_from_config(tmp_path):
+    import pytest
+    from analysis.stage2_velocity_eval import gt_velocity_dir
+    cfg = {'gt_prefix_vel': 'gt/scalarsyn/velocity_', 'datadir': 'data/smoke/scalarsyn'}
+    assert str(gt_velocity_dir(cfg, 'run')) == 'gt/scalarsyn'
+    assert str(gt_velocity_dir(cfg, 'run', 'gt/scalarsyn')) == 'gt/scalarsyn'
+    with pytest.raises(SystemExit, match="not this scene's GT"):
+        gt_velocity_dir(cfg, 'run', 'gt/biplume')                           # another scene's GT
+
+
+def test_gt_velocity_dir_scene_without_gt():
+    import pytest
+    from analysis.stage2_velocity_eval import gt_velocity_dir
+    with pytest.raises(SystemExit, match='has no GT velocity'):
+        gt_velocity_dir({'gt_prefix_vel': None, 'datadir': 'data/smoke/scalarreal'}, 'run')

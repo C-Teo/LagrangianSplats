@@ -1,6 +1,6 @@
 """Which particles blow up in long Stage 2 rollouts, and why?
 
-Rolls a ScalarSyn window out at a fixed beta (no rendering, no gradient) and, after every
+Rolls a Stage 2 window out at a fixed beta (no rendering, no gradient) and, after every
 frame, records for the particles with the largest circulation |Gamma|: their group (initial
 or inflow birth), volume V = mass / rho(x) as the torque uses it, the splat density at x
 (the floor is flow.rho_floor), mass, position, whether they are inside the grid, and the
@@ -118,7 +118,8 @@ def main():
     p.add_argument('--frames', type=int, default=20)
     p.add_argument('--beta', type=float, default=0.008)
     p.add_argument('--init-circulation', choices=('zero', 'gt'), default='gt')
-    p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
+    p.add_argument('--gt-dir', type=Path, default=None,
+                   help="GT for --init-circulation gt (default: from the baseline's args.json)")
     p.add_argument('--substeps', type=int, default=6)
     p.add_argument('--max-cfl', type=float, default=0.5)
     p.add_argument('--max-substeps', type=int, default=64)
@@ -149,7 +150,9 @@ def main():
             initial.u.copy_(saved['u'])
             window = with_initial_circulation(window, initial(window.initial.x))
     elif args.init_circulation == 'gt':
-        gt = gt_frames(args.gt_dir, [args.start], setup.lengths, 2, setup.device)
+        from analysis.stage2_velocity_eval import gt_velocity_dir
+        gt_dir = gt_velocity_dir(setup.settings, args.baseline, args.gt_dir)   # the scene's own GT, or exit
+        gt = gt_frames(gt_dir, [args.start], setup.lengths, 2, setup.device)
         window = with_initial_circulation(window, gt_circulation(window.initial.x, gt[args.start][0], grid))
     flow = VortexFlow(grid, 'free', beta_init=args.beta, fit_beta=False, device=setup.device,
                       volume_max=args.volume_max, torque_inside_only=args.torque_inside_only,

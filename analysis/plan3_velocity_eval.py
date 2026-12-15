@@ -203,6 +203,8 @@ def main():
     if len(setup) != 1:
         raise SystemExit(f'Stage 1 runs disagree on the grid, GT or data: {setup}')
     cfg = next(iter(configs.values()))
+    from analysis.stage2_velocity_eval import gt_velocity_dir
+    gt_velocity_dir(cfg, stage1_runs[0])          # exits clearly for scenes without GT (ScalarReal)
     lengths = tuple(int(cfg[k]) for k in ('Nx', 'Ny', 'Nz'))
     with open(Path(cfg['datadir']) / 'info.json') as fp:
         frame_num = json.load(fp)['train_videos'][0]['frame_num']

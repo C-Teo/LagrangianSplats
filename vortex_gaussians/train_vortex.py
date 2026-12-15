@@ -946,7 +946,8 @@ def main():
                    help='Keep beta in [LO, HI] (projected after each step)')
     p.add_argument('--forcing', choices=('splat', 'gt'), default='splat',
                    help='Oracle C2: buoyancy torque from the GT density instead of the particle splat')
-    p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
+    p.add_argument('--gt-dir', type=Path, default=None,
+                   help="GT for --forcing gt / --init-circulation gt (default: from the baseline's args.json)")
     p.add_argument('--fd-check', action='store_true', help='Compare autograd and finite-difference gradients first')
     p.add_argument('--fd-eps', type=float, default=1e-2)
     p.add_argument('--scan', type=float, nargs=3, metavar=('LO', 'HI', 'N'),
@@ -1083,7 +1084,9 @@ def main():
               f'render difference {band_image_difference:.1e}')
     gt = None
     if args.init_circulation == 'gt' or args.forcing == 'gt':
-        gt = gt_frames(args.gt_dir, range(args.start, args.start + total + 1), setup.lengths,
+        from analysis.stage2_velocity_eval import gt_velocity_dir
+        gt_dir = gt_velocity_dir(setup.settings, args.baseline, args.gt_dir)   # the scene's own GT, or exit
+        gt = gt_frames(gt_dir, range(args.start, args.start + total + 1), setup.lengths,
                        args.grid_scale, device)
     initial = None
     if args.learn_initial or args.init_circulation == 'stage1':

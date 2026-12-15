@@ -1,4 +1,4 @@
-"""Score Stage 2 rollout velocities against ScalarSyn GT, next to Stage 1 on the same footing.
+"""Score Stage 2 rollout velocities against the scene's GT, next to Stage 1 on the same footing.
 
 Each Stage 2 fit (vortex_gaussians.train_vortex --out DIR) saves DIR/velocity_grids.pt: the
 rollout velocity on the solver grid (GT downsampled by grid_scale, node i at fine-cell
@@ -61,6 +61,23 @@ def node_points(shape, h):
     return torch.stack(torch.meshgrid(*axes, indexing='ij'), -1).reshape(-1, 3)
 
 
+def gt_velocity_dir(cfg, run, requested=None):
+    """GT velocity directory of a Stage 1 run's scene, from its args.json (cfg).
+
+    Scenes without GT velocity (ScalarReal: gt_prefix_vel None) cannot be scored and exit with a
+    clear message. An explicit `requested` directory must be the scene's own, so a fit is never
+    scored against another scene's GT."""
+    from pathlib import Path
+    prefix = cfg.get('gt_prefix_vel')
+    if not prefix:
+        raise SystemExit(f"{run}: scene {cfg.get('datadir')} has no GT velocity (gt_prefix_vel is unset), "
+                         f"so velocity cannot be scored; use analysis.plan3_image_eval for image metrics")
+    scene_dir = Path(prefix).parent
+    if requested is not None and Path(requested).resolve() != scene_dir.resolve():
+        raise SystemExit(f'{run}: --gt-dir {requested} is not this scene\'s GT ({scene_dir})')
+    return scene_dir
+
+
 def summarise(rows):
     keys = [k for k in ('mse', 'cosine', 'relative_l2', 'mse_w', 'cosine_w') if k in rows[0]]
     mean = lambda vals: sum(vals) / len(vals) if vals else None
@@ -79,17 +96,19 @@ def main():
 
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('fits', type=Path, nargs='+', help='Stage 2 output dirs with fit.json and velocity_grids.pt')
-    p.add_argument('--gt-dir', type=Path, default=Path('gt/scalarsyn'))
+    p.add_argument('--gt-dir', type=Path, default=None,
+                   help="GT directory (default: from the baseline's args.json; must match it)")
     p.add_argument('--out', type=Path, default=Path('results/stage2_velocity_eval.json'))
     args = p.parse_args()
 
     from velocity_common.dfrbf import TiDFRBF
-    stage1_cache, gt_cache, results = {}, {}, []
+    stage1_cache, gt_cache, results, gt_dirs = {}, {}, [], set()
+    gt_dir = None
 
     def gt(frame, lengths, scale):
-        key = (frame, lengths, scale)
+        key = (gt_dir, frame, lengths, scale)
         if key not in gt_cache:
-            data, _ = load_frames(args.gt_dir, [frame], lengths, scale, 'cpu')
+            data, _ = load_frames(gt_dir, [frame], lengths, scale, 'cpu')
             gt_cache[key] = data[frame]
         return gt_cache[key]
 
@@ -110,6 +129,8 @@ def main():
         shape, h = tuple(saved['grid_shape']), float(saved['h'])
         baseline = info['baseline']
         cfg = json.loads((Path(baseline) / 'args.json').read_text())
+        gt_dir = gt_velocity_dir(cfg, fit, args.gt_dir)
+        gt_dirs.add(str(gt_dir))
         lengths = tuple(int(cfg[k]) for k in ('Nx', 'Ny', 'Nz'))
         scale = round(lengths[0] / shape[0])
         start = int(info['start'])
@@ -150,7 +171,7 @@ def main():
         results.append(entry)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({'gt_dir': str(args.gt_dir), 'fits': results}, indent=2, allow_nan=False) + '\n')
+    args.out.write_text(json.dumps({'gt_dir': ', '.join(sorted(gt_dirs)), 'fits': results}, indent=2, allow_nan=False) + '\n')
 
     lines = ['# Stage 2 velocity vs GT', '',
              'Masked (GT density > 0) on the pooled solver grid, mean over the fitted frames. '
