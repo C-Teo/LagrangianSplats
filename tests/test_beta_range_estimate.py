@@ -72,3 +72,10 @@ def test_estimate_scales_with_density_units():
     e2 = beta_estimates(0.01, 2.0, 0.5, 3.0, 2.0)
     assert e2['beta_min_from_acceleration'] == pytest.approx(e1['beta_min_from_acceleration'] / 2)
     assert e2['beta_from_rise'] == pytest.approx([v / 2 for v in e1['beta_from_rise']])
+
+
+def test_plume_profile_flags_front_at_grid_top():
+    """A front in the top layer is clipped by the grid, so the rise speed would be underestimated."""
+    rho = column_with_cap()
+    assert plume_profile(rho, 2.0, 0.5, 8.0)['at_top'] is False
+    assert plume_profile(rho, 2.0, 0.01, 8.0)['at_top'] is True              # background reaches the top

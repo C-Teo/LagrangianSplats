@@ -64,7 +64,8 @@ def plume_profile(rho, h, threshold, band, up=UP):
     cap = above[lo:j + 1]
     footprint = int(cap.any(0).sum()) * h * h
     return {'front': front, 'cap_radius': math.sqrt(footprint / math.pi),
-            'rho_cap': float(rho[lo:j + 1][cap].mean()), 'cap_cells': int(cap.sum())}
+            'rho_cap': float(rho[lo:j + 1][cap].mean()), 'cap_cells': int(cap.sum()),
+            'at_top': j == rho.shape[0] - 1}                 # front reached the grid top: height is clipped
 
 
 def fit_kinematics(t, h):
@@ -132,11 +133,16 @@ def main():
             rho_late = float(np.mean([prof[t]['rho_cap'] for t in late]))
             R_late = float(np.mean([prof[t]['cap_radius'] for t in late]))
             est = beta_estimates(kin_early['a'], rho_early, kin_late['U'], R_late, rho_late)
+            at_top = [t for t in frames if prof[t]['at_top']]
+            if at_top:
+                print(f'{run.name} threshold {fraction}: WARNING front at the grid top in frames {at_top}; '
+                      f'the rise speed is underestimated (use an earlier --frames range)')
             results.append({'run': str(run), 'threshold_fraction': fraction, 'threshold': fraction * peak,
                             'first_frame_peak': peak, 'dt_per_frame': dt,
                             'early_frames': [early[0], early[-1]], 'late_frames': [late[0], late[-1]],
                             'early': kin_early, 'late': kin_late, 'rho_cap_early': rho_early,
-                            'rho_cap_late': rho_late, 'cap_radius_late': R_late, **est, 'profile': prof})
+                            'rho_cap_late': rho_late, 'cap_radius_late': R_late, **est,
+                            'frames_at_top': at_top, 'profile': prof})
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps({'c_range': [C_LO, C_HI], 'rho_scale': args.rho_scale, 'band': args.band,
@@ -145,14 +151,15 @@ def main():
     lines = ['# GT-free beta estimate from the smoke motion', '',
              f'Front = top of the density above threshold x first-frame peak; cap = {args.band:g} below it; '
              f'time in model units; C in [{C_LO}, {C_HI}].', '',
-             '| run | threshold | early a | late U | cap R | rho_cap | beta >= (accel.) | beta (rise) |',
-             '|' + '---|' * 8]
+             '| run | threshold | early a | late U | cap R | rho_cap | beta >= (accel.) | beta (rise) | front at top |',
+             '|' + '---|' * 9]
     for e in results:
         rise = e['beta_from_rise']
         lines.append(f"| {Path(e['run']).parent.name}/{Path(e['run']).name} | {e['threshold_fraction']:g} | "
                      f"{e['early']['a']:.4f} | {e['late']['U']:.4f} | {e['cap_radius_late']:.2f} | "
                      f"{e['rho_cap_late']:.4g} | {fmt(e['beta_min_from_acceleration'])} | "
-                     f"{'–' if rise is None else f'{rise[0]:.4f}–{rise[1]:.4f}'} |")
+                     f"{'–' if rise is None else f'{rise[0]:.4f}–{rise[1]:.4f}'} | "
+                     f"{', '.join(map(str, e['frames_at_top'])) or 'no'} |")
     md = args.out.with_suffix('.md')
     md.write_text('\n'.join(lines) + '\n')
     print('\n'.join(lines))
