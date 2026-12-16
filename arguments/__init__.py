@@ -60,6 +60,9 @@ class ModelParams(ParamGroup):
         self.llffhold=8
         self.num_init_points = 2000
         self.half_res = False
+        # > 0 replaces the extent computed from the training cameras (sparse-view runs pin it to
+        # the full camera set's value; see analysis/sparse_views.py). 0 keeps the computed one.
+        self.cameras_extent = 0.0
         super().__init__(parser, "Loading Parameters", sentinel)
 
     def extract(self, args):

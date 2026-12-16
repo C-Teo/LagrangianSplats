@@ -68,6 +68,10 @@ class Scene:
         self.maxtime = scene_info.maxtime
         self.dataset_type = dataset_type
         self.cameras_extent = scene_info.nerf_normalization["radius"]
+        extent = float(getattr(args, 'cameras_extent', 0.0) or 0.0)
+        if extent > 0:
+            print(f"Camera extent {extent:.4f} from the config (training cameras give {self.cameras_extent:.4f})")
+            self.cameras_extent = extent
         print("Loading Training Cameras")
         self.train_camera = FourDGSdataset(scene_info.train_cameras, args, dataset_type)
         print("Loading Test Cameras")
