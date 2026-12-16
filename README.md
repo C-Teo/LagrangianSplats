@@ -46,7 +46,8 @@ Mean of three held-out Stage 1 baselines; velocity is compared with ground truth
   forecast renders 1.3 dB worse. The learned β lands within 15% of ground truth.
 - Limitations: the plume core is about half as fast as ground truth, because vortex elements exist
   only where smoke is visible; Stage 2 fits its training views 9.5 dB worse than Stage 1's per-frame
-  fit; the velocity results are on one scene (Biplume has passed preliminary checks only).
+  fit; the velocity results are on one scene. Biplume, the other GT scene without obstacles, is driven by
+  two opposing jets rather than buoyancy (its GT buoyancy fit explains 0%), so it is out of scope.
 
 ### Real capture (ScalarReal, no ground-truth velocity)
 
