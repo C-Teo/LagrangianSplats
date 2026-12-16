@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 from analysis.stage1_gt_fit import (
+    gt_velocity_path,
     curl_from_grad,
     downsample,
     grad_v,
@@ -73,8 +74,8 @@ def main():
         parser.error('Use a nonnegative frame and border and a positive grid scale.')
     if min(args.grid) < 7 or min(args.grid) // args.grid_scale <= max(1, 2 * args.border):
         parser.error('The crop must support layout detection and leave an interior after downsampling.')
-    path = args.gt_dir / f'velocity_{args.frame:04d}.npz'
     try:
+        path = gt_velocity_path(args.gt_dir, args.frame)
         raw = load_gt_velocity(args.gt_dir, args.frame, args.grid).float()
     except (FileNotFoundError, ValueError) as exc:
         parser.error(str(exc))

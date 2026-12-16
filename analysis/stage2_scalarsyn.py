@@ -27,7 +27,7 @@ def load_frames(root, indices, shape, scale, device):
             rho = data['arr_0'][:nz, :ny, :nx, 0].transpose(2, 1, 0)
             densities.append(downsample(torch.from_numpy(np.ascontiguousarray(rho)).float(), scale))
         if tuple(rho.shape) != shape:
-            raise ValueError(f'Unexpected ScalarSyn volume dimensions at frame {t}')
+            raise ValueError(f'{root}: GT density at frame {t} has shape {tuple(rho.shape)}, expected {shape}')
     probe = max(velocities, key=lambda v: float(v.square().mean()))
     order, layout, _ = resolve_velocity_layout([probe], device)
     for i, v in enumerate(velocities):

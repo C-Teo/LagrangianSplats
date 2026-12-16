@@ -44,10 +44,25 @@ DTYPE = torch.float64
 # Loading and axis conventions
 # ----------------------------------------------------------------------------
 
+GT_VELOCITY_NAMES = ('velocity_', 'velocityGrid_')   # ScalarSyn; Biplume, Sphere, Suzanne
+
+
+def gt_velocity_path(gt_dir: Path, frame: int) -> Path:
+    """The GT velocity file of one frame. Scenes name it velocity_NNNN or velocityGrid_NNNN; a
+    directory holding both (or neither) is refused rather than guessed."""
+    gt_dir = Path(gt_dir)
+    found = [gt_dir / f'{name}{frame:04d}.npz' for name in GT_VELOCITY_NAMES]
+    found = [path for path in found if path.is_file()]
+    if len(found) != 1:
+        names = ' or '.join(f'{name}{frame:04d}.npz' for name in GT_VELOCITY_NAMES)
+        raise FileNotFoundError(f'{gt_dir}: expected exactly one of {names}, found {len(found)}')
+    return found[0]
+
+
 def load_gt_velocity(gt_dir: Path, frame: int, crop_xyz) -> torch.Tensor:
     """Read one raw velocity frame as [X,Y,Z,3], with stored component order."""
     nx, ny, nz = crop_xyz
-    path = gt_dir / f'velocity_{frame:04d}.npz'
+    path = gt_velocity_path(gt_dir, frame)
     with np.load(path) as data:
         velocity = data['arr_0'][:nz, :ny, :nx, :]
         if velocity.shape != (nz, ny, nx, 3):
@@ -154,8 +169,11 @@ STRETCH = {'orig': '...i,...ij->...j',    # train.py as written: (grad v)^T w
            'fixed': '...j,...ij->...i'}   # (w . grad) v
 
 
-def frame_terms(rho0, v0, rho1, v1, k, h, y_up, mask_rel, inflow_y_frac, border):
-    """Residuals and regressors for one frame pair, restricted to the analysis mask."""
+def frame_terms(rho0, v0, rho1, v1, k, h, y_up, mask_rel, inflow_y_frac, border, y_keep=None):
+    """Residuals and regressors for one frame pair, restricted to the analysis mask.
+
+    y_keep = (lo, hi) keeps only cells with lo <= y < hi (grid cells), e.g. one plume of a
+    two-source scene, or the flow between a bottom and a top source."""
     g0 = grad_v(v0, h)
     w0 = curl_from_grad(g0)
     w1 = curl_from_grad(grad_v(v1, h))
@@ -172,6 +190,10 @@ def frame_terms(rho0, v0, rho1, v1, k, h, y_up, mask_rel, inflow_y_frac, border)
     mask[:, :border] = mask[:, -border:] = False
     mask[:, :, :border] = mask[:, :, -border:] = False
     mask[:, :int(math.ceil(inflow_y_frac * Y)) + border] = False   # inflow source region
+    if y_keep is not None:
+        lo, hi = y_keep
+        mask[:, :max(0, int(lo))] = False
+        mask[:, int(hi):] = False
 
     out = {'mask_n': int(mask.sum())}
     transport = w1 - w_adv
