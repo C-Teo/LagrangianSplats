@@ -1172,7 +1172,8 @@ def main():
           + (f' (stand-ins from births {setup.filled_inflow})' if setup.filled_inflow else '')
           + (f'; then {args.predict} predicted frames (missing births {setup.missing_inflow[len(missing):] or "none"})'
              if args.predict else ''))
-    report = {'baseline': str(args.baseline), 'start': args.start, 'frames': args.frames, 'split': args.split,
+    report = {'baseline': str(args.baseline), 'data_dir': str(args.data_dir) if args.data_dir else None,
+              'start': args.start, 'frames': args.frames, 'split': args.split,
               'grid': shape, 'boundary': args.boundary, 'dt': dt, 'substeps': args.substeps,
               'volume_max': args.volume_max, 'torque_inside_only': args.torque_inside_only,
               'stretch_rate_max': args.stretch_rate_max, 'gamma_clip': args.gamma_clip,

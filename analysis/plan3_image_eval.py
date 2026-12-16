@@ -150,7 +150,7 @@ def replay_fit(fit, device):
     baseline = Path(info['baseline'])
     cfg = json.loads((baseline / 'args.json').read_text())
     grid_scale = round(int(cfg['Nx']) / int(info['grid'][0]))
-    setup = load_scalarsyn(baseline, None, int(info['start']), int(info['frames']), grid_scale=grid_scale,
+    setup = load_scalarsyn(baseline, info.get('data_dir'), int(info['start']), int(info['frames']), grid_scale=grid_scale,
                            rho_scale=info['rho_scale'], split=info.get('split', 'train'),
                            inflow=bool(info.get('inflow_births')), fill_inflow=bool(info.get('filled_inflow_births')))
     if list(setup.grid.shape) != list(info['grid']):
