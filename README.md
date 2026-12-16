@@ -46,7 +46,20 @@ Mean of three held-out Stage 1 baselines; velocity is compared with ground truth
   forecast renders 1.3 dB worse. The learned β lands within 15% of ground truth.
 - Limitations: the plume core is about half as fast as ground truth, because vortex elements exist
   only where smoke is visible; Stage 2 fits its training views 9.5 dB worse than Stage 1's per-frame
-  fit; all results are on one scene so far (ScalarReal and Biplume have passed preliminary checks).
+  fit; the velocity results are on one scene (Biplume has passed preliminary checks only).
+
+### Real capture (ScalarReal, no ground-truth velocity)
+
+Same protocol and settings; only images and β can be scored. Mean of three held-out baselines:
+
+| | Stage 1 (LagrangianSplats) | Stage 2 (ours) |
+|---|---|---|
+| Test PSNR / SSIM, frames 1–28 | 27.81 / 0.968 | **28.78 / 0.971** |
+| Forecast frames 11–28: test PSNR | 25.05 (smoke frozen at frame 10) | **27.45** (β = 0: 26.43) |
+
+- Stage 2 renders the held-out camera better than Stage 1 on every baseline (+0.7 to +1.2 dB).
+- The GT-free β range from the rise speed is 0.006–0.07. β settles on its floor, and buoyancy
+  improves the forecast on two of three baselines only.
 
 ## Installation
 
@@ -190,6 +203,11 @@ Forecast instead: replace `--frames 28 --chain 10` with `--frames 10 --predict 1
 roll out 11–28 without their images). Other options: `--beta 0 --fix-beta` or
 `--beta 0.008 --fix-beta` in place of `--beta 0.009 --beta-range ...` (buoyancy ablation), `--nu` / `--fit-nu` (viscosity, single window only).
 `results/*.sh` hold the exact commands behind each result.
+
+ScalarReal: train the baselines with `CONFIG=configs/scenes/scalarreal_stage1.py` (as above, suffix
+`_heldout_sreal`), then `bash scripts/run_scalarreal_stage2.sh <baseline> <tag> 0.006 0.07` runs the
+whole-sequence, forecast and β = 0 fits; score them with `analysis.plan3_image_eval` and
+`analysis.forecast_image_summary` (velocity evaluation exits, as there is no GT).
 
 ### Layout
 
