@@ -642,6 +642,12 @@ def baseline_inflow_groups(run, first_birth, last_birth, device):
     return dict(sorted(groups.items()))
 
 
+def baseline_has_inflow(settings: dict) -> bool:
+    """Whether the Stage 1 run (its args.json) added inflow smoke at all. Biplume's config sets
+    inflow_ratio 0, so its baselines save no inflow groups, and none of its births is missing."""
+    return float(settings.get('inflow_ratio', 0.1)) > 0
+
+
 def fill_missing_inflow(groups: dict, births) -> tuple[dict, dict]:
     """Stand-ins for inflow births the Stage 1 baseline never created.
 
@@ -763,8 +769,11 @@ def load_scalarsyn(baseline, data_dir=None, start=0, frames=10, *, grid_scale=2,
     transform = CoordinateTransform(*transform_parameters(scene_metadata, settings), device)
     sh_degree, anchor = read_anchor(baseline / 'frame_gaussians' / f'frame_{start:03d}_gaussian.pth')
     anchor = {k: v.to(device) for k, v in anchor.items()}
+    if not baseline_has_inflow(settings):
+        inflow = fill_inflow = False    # Biplume: Stage 1 adds no smoke, so no birth is missing
     groups = baseline_inflow_groups(baseline, start + 1, start + frames, device) if inflow else {}
-    missing = [b for b in range(start + 1, start + frames + 1) if b not in groups]
+    missing = [b for b in range(start + 1, start + frames + 1) if b not in groups] \
+        if baseline_has_inflow(settings) else []
     filled = {}
     if fill_inflow:
         groups, filled = fill_missing_inflow(groups, range(start + 1, start + frames + 1))
