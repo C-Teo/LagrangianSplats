@@ -13,7 +13,7 @@ their mean). Fewer cameras shrink it (ScalarReal: 1.37 with 4 views, 0.68 for ca
 configs pin it to the full set's value through ModelParams' cameras_extent; this script reports
 both values.
 
-    python -I -m analysis.sparse_views data/smoke/scalarreal data/smoke/scalarreal_2v_c00c02 \
+    uv run --no-sync python -m analysis.sparse_views data/smoke/scalarreal data/smoke/scalarreal_2v_c00c02 \
         --cameras cam_00 cam_02
 """
 import json
