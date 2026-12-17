@@ -58,9 +58,10 @@ def heldout_figure(rows, out, title):
         axes[0, c].set_title(name, fontsize=9, color=INK)
     for ax in axes.ravel():
         style(ax)
-    fig.suptitle(title, color=INK, fontsize=9)
+    if title is not None:                   # None: no overall title (the paper caption says it)
+        fig.suptitle(title, color=INK, fontsize=9)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=150)
+    fig.savefig(out, dpi=150, bbox_inches='tight' if title is None else None, pad_inches=0.03)
     plt.close(fig)
 
 
@@ -81,6 +82,7 @@ def main():
     p.add_argument('--tolerance', type=float, default=0.1,
                    help='largest relative replay-vs-saved velocity difference allowed')
     p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--no-title', action='store_true', help='no overall title above the panels')
     args = p.parse_args()
     if not torch.cuda.is_available():
         p.error('The camera renderer requires CUDA')
@@ -118,8 +120,10 @@ def main():
         print(f'frame {t}: Stage 1 {psnr(rows[-1][2], obs):.2f} dB, Stage 2 {psnr(s2, obs):.2f} dB')
     seen = 'Stage 1 trained on this camera' if stage1_saw_test_view(baseline) and args.split == 'test' \
         else 'neither stage trained on this camera'
-    heldout_figure(rows, args.out, f'{args.split} camera: {seen}\n'
-                                   f'PSNR of this view, 8-bit images; {args.fit.name}, replay within {diff:.1e}')
+    title = (f'{args.split} camera: {seen}\n'
+             f'PSNR of this view, 8-bit images; {args.fit.name}, replay within {diff:.1e}')
+    print(title)
+    heldout_figure(rows, args.out, None if args.no_title else title)
     print(f'Wrote {args.out}')
 
 

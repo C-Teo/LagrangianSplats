@@ -41,3 +41,11 @@ def test_figure_writes_png(tmp_path):
     out = tmp_path / 'f.png'
     per_window_figure(values, labels, out, 'title')
     assert out.read_bytes()[:8] == b'\x89PNG\r\n\x1a\n'
+
+
+def test_no_title_leaves_less_space_above(tmp_path):
+    import matplotlib.image as mpimg
+    values, labels = window_values(fake_velocity(), fake_image())
+    per_window_figure(values, labels, tmp_path / 't.png', 'a title')
+    per_window_figure(values, labels, tmp_path / 'n.png', None)
+    assert mpimg.imread(tmp_path / 'n.png').shape[0] < mpimg.imread(tmp_path / 't.png').shape[0]

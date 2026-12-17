@@ -41,3 +41,12 @@ def test_heldout_figure_writes_a_png(tmp_path):
     out = tmp_path / 'figs' / 'f.png'
     heldout_figure(rows, out, 'test')
     assert out.is_file() and out.stat().st_size > 0
+
+
+def test_heldout_figure_without_title(tmp_path):
+    import matplotlib.image as mpimg
+    obs = np.random.default_rng(2).uniform(0, 1, (8, 5, 3))
+    rows = [(t, obs, np.clip(obs + 0.05, 0, 1), np.clip(obs - 0.1, 0, 1)) for t in (1, 10)]
+    heldout_figure(rows, tmp_path / 't.png', 'line one\nline two')
+    heldout_figure(rows, tmp_path / 'n.png', None)
+    assert mpimg.imread(tmp_path / 'n.png').shape[0] < mpimg.imread(tmp_path / 't.png').shape[0]

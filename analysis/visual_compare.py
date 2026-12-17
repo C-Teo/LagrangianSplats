@@ -41,7 +41,7 @@ def style(ax):
         s.set_visible(False)
 
 
-def image_figure(fits, labels, frames, out):
+def image_figure(fits, labels, frames, out, title=True):
     import matplotlib.pyplot as plt
     cols = ['observed'] + labels + [f'|error|, {l}' for l in labels]
     fig, axes = plt.subplots(len(frames), len(cols), figsize=(2.1 * len(cols), 2.4 * len(frames)),
@@ -68,8 +68,9 @@ def image_figure(fits, labels, frames, out):
         axes[0, c].set_title(name, fontsize=9, color=INK)
     for ax in axes.ravel():
         style(ax)
-    fig.suptitle('Rendered vs observed, one training camera (PSNR on this view only)', color=INK)
-    fig.savefig(out, dpi=130)
+    if title:
+        fig.suptitle('Rendered vs observed, one training camera (PSNR on this view only)', color=INK)
+    fig.savefig(out, dpi=130, bbox_inches=None if title else 'tight', pad_inches=0.03)
     plt.close(fig)
 
 
@@ -85,7 +86,7 @@ def eval_scores(path, fit):
     return {}
 
 
-def velocity_figure(fits, labels, frames, out, device, evals):
+def velocity_figure(fits, labels, frames, out, device, evals, title=True):
     import matplotlib.pyplot as plt
     from analysis.plan3_velocity_eval import (grid_points, load_gt, sample_stage2, stage1_velocity,
                                               stage2_frames)
@@ -161,9 +162,10 @@ def velocity_figure(fits, labels, frames, out, device, evals):
         axes[0, c].set_title(name, fontsize=9, color=INK)
     for ax in axes.ravel():
         style(ax)
-    fig.suptitle(f'Velocity, mid-depth slice z = {zc}. Colour: speed; arrows: in-plane velocity;\n'
-                 'grey line: GT smoke boundary. Scores: whole volume, this frame', color=INK, fontsize=10)
-    fig.savefig(out, dpi=130)
+    if title:
+        fig.suptitle(f'Velocity, mid-depth slice z = {zc}. Colour: speed; arrows: in-plane velocity;\n'
+                     'grey line: GT smoke boundary. Scores: whole volume, this frame', color=INK, fontsize=10)
+    fig.savefig(out, dpi=130, bbox_inches=None if title else 'tight', pad_inches=0.03)
     plt.close(fig)
 
 
@@ -184,6 +186,7 @@ def main():
     p.add_argument('--velocity-frames', type=int, nargs='+', default=[5, 15, 25])
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--out', type=Path, required=True, help='output prefix')
+    p.add_argument('--no-title', action='store_true', help='no overall title above the panels')
     args = p.parse_args()
     if len(args.labels) != len(args.fits) or (args.evals and len(args.evals) != len(args.fits)):
         p.error('give one label (and one eval JSON, if any) per fit')
@@ -191,9 +194,9 @@ def main():
     if len(bases) != 1:
         p.error(f'fits use different Stage 1 baselines: {sorted(bases)}')
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    image_figure(args.fits, args.labels, args.image_frames, Path(f'{args.out}_images.png'))
+    image_figure(args.fits, args.labels, args.image_frames, Path(f'{args.out}_images.png'), not args.no_title)
     velocity_figure(args.fits, args.labels, args.velocity_frames, Path(f'{args.out}_velocity.png'),
-                    args.device, args.evals)
+                    args.device, args.evals, not args.no_title)
     print(f'Wrote {args.out}_images.png and {args.out}_velocity.png')
 
 

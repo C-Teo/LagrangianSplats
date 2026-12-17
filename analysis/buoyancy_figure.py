@@ -106,10 +106,11 @@ def buoyancy_figure(data, out, title):
     right.set_title('Test-view PSNR, dB  (↑ better)', loc='left', color=INK, fontsize=10)
     right.legend(frameon=False, fontsize=8, loc='upper right')
     _style(right)
-    fig.suptitle(title, color=INK, fontsize=10, x=0.01, ha='left')
+    if title is not None:                   # None: no overall title (the paper caption says it)
+        fig.suptitle(title, color=INK, fontsize=10, x=0.01, ha='left')
     fig.tight_layout()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=200)
+    fig.savefig(out, dpi=200, bbox_inches='tight' if title is None else None, pad_inches=0.03)
     plt.close(fig)
 
 
@@ -120,6 +121,7 @@ def main():
                     help='A label then its fit dirs (one per baseline); repeat per setting')
     ap.add_argument('--out', required=True)
     ap.add_argument('--title', default=None)
+    ap.add_argument('--no-title', action='store_true', help='no overall title above the panels')
     args = ap.parse_args()
     if any(len(s) < 2 for s in args.setting):
         ap.error('Each --setting needs a label and at least one fit dir')
@@ -128,7 +130,7 @@ def main():
     n = len(data[0][1]['mse_w'])
     title = args.title or (f'Buoyancy: fitted images cannot tell β apart, the forecast needs it '
                            f'(mean of {n} baselines, dots = each)')
-    buoyancy_figure(data, args.out, title)
+    buoyancy_figure(data, args.out, None if args.no_title else title)
     for label, v in data:
         print(label, {k: round(float(a.mean()), 4) for k, a in v.items()})
     print('wrote', args.out)

@@ -97,10 +97,11 @@ def per_window_figure(values, labels, out, title):
         for side in ('left', 'bottom'):
             ax.spines[side].set_color(GRID)
     axes[0, 0].legend(frameon=False, fontsize=8, loc='upper left')
-    fig.suptitle(title, color=INK, fontsize=10, x=0.01, ha='left')
+    if title is not None:                   # None: no overall title (the paper caption says it)
+        fig.suptitle(title, color=INK, fontsize=10, x=0.01, ha='left')
     fig.tight_layout()
     Path(out).parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=200)
+    fig.savefig(out, dpi=200, bbox_inches='tight' if title is None else None, pad_inches=0.03)
     plt.close(fig)
 
 
@@ -110,6 +111,7 @@ def main():
     ap.add_argument('image_json', nargs='?')
     ap.add_argument('--out', required=True)
     ap.add_argument('--title', default=None)
+    ap.add_argument('--no-title', action='store_true', help='no overall title above the panels')
     args = ap.parse_args()
     velocity = json.loads(Path(args.velocity_json).read_text())
     image = json.loads(Path(args.image_json).read_text()) if args.image_json else None
@@ -117,7 +119,7 @@ def main():
     n = len(velocity['fits'])
     title = args.title or (f'Per window, Stage 1 vs Stage 2: bars and lines = mean of {n} '
                            'baselines, dots = each baseline')
-    per_window_figure(values, labels, args.out, title)
+    per_window_figure(values, labels, args.out, None if args.no_title else title)
     for (metric, split), v in values.items():
         name = metric if split is None else f'{split} {metric}'
         print(name, 'S1', np.round(v['stage1'].mean(0), 4), 'S2', np.round(v['stage2'].mean(0), 4))
