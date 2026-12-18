@@ -1,9 +1,12 @@
-# Vortex Gaussians: Enforcing Buoyancy-Driven Momentum in Lagrangian Gaussian Smoke Reconstruction
+# VortexSplat: Enforcing Buoyancy-Driven Momentum in Lagrangian Gaussian Smoke Reconstruction
 
 CSC2539 course project (University of Toronto), built on
 [LagrangianSplats](https://arxiv.org/abs/2605.09299) (Tao, Chen and Chu, SIGGRAPH 2026)
 ([project page](https://taoningxiao.github.io/lagrangiansplats/),
 [dataset](https://huggingface.co/datasets/tnx123/LagrangianSplats-Dataset)).
+
+Report: [`CSC2539_Final_Report.pdf`](CSC2539_Final_Report.pdf) (proposal:
+[`Project_Proposal.pdf`](Project_Proposal.pdf)).
 
 ![](imgs/vortex_gaussians_overview.png)
 
@@ -58,9 +61,13 @@ Same protocol and settings; only images and β can be scored. Mean of three held
 | Test PSNR / SSIM, frames 1–28 | 27.81 / 0.968 | **28.78 / 0.971** |
 | Forecast frames 11–28: test PSNR | 25.05 (smoke frozen at frame 10) | **27.45** (β = 0: 26.43) |
 
-- Stage 2 renders the held-out camera better than Stage 1 on every baseline (+0.7 to +1.2 dB).
+- Stage 2 renders the held-out camera better than Stage 1 on every baseline (+0.7 to +1.1 dB).
 - The GT-free β range from the rise speed is 0.006–0.07. β settles on its floor, and buoyancy
   improves the forecast on two of three baselines only.
+- Two training cameras instead of four (both stages retrained, Stage 1's camera extent kept at its
+  four-view value): Stage 2 still leads, but by less. Test PSNR, Stage 1 → Stage 2: 27.63 → 28.13 dB
+  with the cameras either side of the test camera, 24.88 → 25.10 dB with both on one side (four
+  views: +0.97 dB). The physics does not make up for missing views.
 
 ## Installation
 
@@ -209,6 +216,16 @@ ScalarReal: train the baselines with `CONFIG=configs/scenes/scalarreal_stage1.py
 `_heldout_sreal`), then `bash scripts/run_scalarreal_stage2.sh <baseline> <tag> 0.006 0.07` runs the
 whole-sequence, forecast and β = 0 fits; score them with `analysis.plan3_image_eval` and
 `analysis.forecast_image_summary` (velocity evaluation exits, as there is no GT).
+
+Two-view ScalarReal: build a data folder with two training cameras (links, no copies), then run both
+stages on it as above. For the cameras on one side, use `scalarreal_2v_c03c04` and `cam_03 cam_04`:
+
+```bash
+uv run --no-sync python -m analysis.sparse_views data/smoke/scalarreal data/smoke/scalarreal_2v_c00c02 \
+  --cameras cam_00 cam_02
+# Stage 1: CONFIG=configs/scenes/scalarreal_2v_c00c02_stage1.py (camera extent pinned to the 4-view value)
+bash scripts/run_scalarreal_stage2.sh <2-view baseline> <tag> 0.006 0.07
+```
 
 ### Layout
 
