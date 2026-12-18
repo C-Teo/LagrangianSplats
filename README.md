@@ -7,8 +7,12 @@ CSC2539 course project (University of Toronto), built on
 
 Report: [`CSC2539_Final_Report.pdf`](CSC2539_Final_Report.pdf) (proposal:
 [`Project_Proposal.pdf`](Project_Proposal.pdf)).
+Checkpoints and evaluation outputs: [huggingface.co/CSC2539](https://huggingface.co/CSC2539).
 
-![](imgs/vortex_gaussians_overview.png)
+![Forecasting unseen smoke: observed, frozen at frame 10, and ours on a held-out camera](imgs/teaser.png)
+
+*Fitted to four views of frames 0–10, the vortex Gaussians roll forward without images and rise with the
+plume on a held-out camera, while smoke frozen at frame 10 stays low.*
 
 ## Overview
 
@@ -84,8 +88,8 @@ uv run --no-sync python main.py --configs configs/scenes/scalarsyn.py
 `scripts/install.sh` then does the rest, in this order:
 
 1. Downloads the dataset, verifies it and scans it (see [Dataset](#dataset)).
-2. Downloads the pretrained weights for the LPIPS metric (see [Pretrained weights](#pretrained-weights)).
-3. Clones the two CUDA extensions at pinned commits (see [CUDA extensions](#cuda-extensions)).
+2. Downloads the pretrained weights for the LPIPS metric and checks their hashes.
+3. Clones the two CUDA extensions from 3D Gaussian Splatting at pinned commits.
 4. Compiles them into `.venv` and checks that they import.
 
 It is safe to re-run; finished scenes, verified weights and existing clones are skipped.
@@ -100,38 +104,6 @@ Check versions before building:
 uv run --no-sync python -c "import torch; print(torch.__version__, torch.version.cuda)"
 nvcc --version
 ```
-
-### Pretrained weights
-
-The LPIPS evaluation metric uses ImageNet-pretrained VGG16, AlexNet and SqueezeNet 1.1 backbones from `download.pytorch.org`, plus small LPIPS linear layers shipped inside the hash-locked `lpips` wheel. Every one of these files is pinned by full SHA-256 in `lpipsPyTorch/weights.sha256`:
-
-- `scripts/install.sh` downloads the backbones into `weights/` (gitignored, files made read-only) and rejects any file whose hash does not match.
-- The code checks the hash again every time it loads a file, then loads it with PyTorch's safe weights-only loader. A missing or altered file is an error; nothing is downloaded at runtime.
-
-torchvision's built-in `weights=` downloader is not used, because it neither checks hashes nor uses the safe loader.
-
-### Runtime safeguards
-
-`main.py` calls `utils/security.py:harden_runtime()` before anything else. It:
-
-- forces every `torch.load` to the safe weights-only loader, even one that asks for `weights_only=False`, so a checkpoint cannot run code while being loaded;
-- blocks all `torch.hub` downloads, so no library can silently fetch and unpickle files at runtime.
-
-Any new entrypoint script should call `harden_runtime()` first as well. For extra isolation the code needs no network at runtime, so it can be run with networking disabled, for example `unshare -rn uv run --no-sync python main.py ...` on Linux.
-
-### CUDA extensions
-
-The renderer relies on two CUDA extensions from the official implementation of the 3D Gaussian Splatting paper, [*3D Gaussian Splatting for Real-Time Radiance Field Rendering*](https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/) (Kerbl, Kopanas, Leimkühler and Drettakis, SIGGRAPH 2023), by the GRAPHDECO group at Inria. They are not on PyPI, so `scripts/install.sh` clones them and pins each one by full commit hash:
-
-| Folder | Source | Pinned commit |
-|---|---|---|
-| `submodules/depth-diff-gaussian-rasterization` | [graphdeco-inria/diff-gaussian-rasterization](https://github.com/graphdeco-inria/diff-gaussian-rasterization) (differentiable Gaussian rasterizer) | `59f5f77e3ddbac3ed9db93ec2cfe99ed6c5d121d` |
-| `submodules/depth-diff-gaussian-rasterization/third_party/glm` | [g-truc/glm](https://github.com/g-truc/glm) (header-only maths library used by the rasterizer) | `5c46b9c07008ae65cb81ab79cd677ecc1934b903` |
-| `submodules/simple-knn` | [bkerbl/simple-knn](https://gitlab.inria.fr/bkerbl/simple-knn) on Inria GitLab (nearest-neighbour distances) | `86710c2d4b46680c02301765dd79e465819c8f19` |
-
-The script refuses to build if a clone is not at its pinned commit or has modified tracked files. The one change it makes itself is adding `#include <cstdint>` to `cuda_rasterizer/rasterizer_impl.h`, which the pinned rasterizer commit needs in order to compile with recent GCC.
-
-Both extensions are licensed by Inria for non-commercial research and evaluation use only; see the `LICENSE.md` in each folder.
 
 ## Dataset
 
@@ -255,4 +227,5 @@ This project builds on LagrangianSplats; please cite the original paper:
 ## License
 
 This project is released under the MIT License, as is LagrangianSplats. See `LICENSE` for details.
-The CUDA extensions have their own non-commercial licence (see [CUDA extensions](#cuda-extensions)).
+The CUDA extensions that `scripts/install.sh` clones into `submodules/` (from Inria's 3D Gaussian Splatting) are
+licensed for non-commercial research and evaluation use only; see the `LICENSE.md` in each folder.
